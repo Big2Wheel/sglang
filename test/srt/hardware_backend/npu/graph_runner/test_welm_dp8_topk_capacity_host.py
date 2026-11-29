@@ -220,6 +220,7 @@ class CaptureScopeHostTests(unittest.TestCase):
             {
                 "_BLOCK1_OPERATORS",
                 "_BLOCK1_VARIANTS",
+                "_BLOCK1_MASKED_NORM",
                 "_DISPATCH",
                 "_sdk_operator",
                 "_select_block1_groups",
@@ -333,11 +334,14 @@ class CaptureScopeHostTests(unittest.TestCase):
             "name": name("MoeLowLatencyDispatchV2"),
             "index": 8,
             "native": object(),
+            "blocks": 28,
         }
         audit = self.backend["_audit_block1_groups"]
-        audit(SimpleNamespace(steps=[ordered, dispatch]), groups)
+        graph = SimpleNamespace(steps=[ordered, dispatch], tasks={8: dispatch})
+        audit(graph, groups)
         with self.assertRaisesRegex(RuntimeError, "original Dispatch boundary"):
-            audit(SimpleNamespace(steps=[ordered, dict(dispatch, index=9)]), groups)
+            graph.steps[1] = dict(dispatch, index=9)
+            audit(graph, groups)
 
 
 if __name__ == "__main__":

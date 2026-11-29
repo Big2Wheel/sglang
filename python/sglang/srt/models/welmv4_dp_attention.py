@@ -39,6 +39,7 @@ from sglang.srt.layers.welmv4_mk_triton import (
     postmoe_capture_bucket,
 )
 from sglang.srt.layers.welmv4_op import mmq_style_norm_after_attn
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.state_capturer.routed_experts import local_dp_route_slot
 from sglang.srt.utils import get_bool_env_var
 
@@ -1331,6 +1332,31 @@ class WelmDpAttentionExecutor:
             state.residual = state.residual.narrow(0, 0, real_rows)
         return state
 
+    @staticmethod
+    def _use_dp8_masked_o_norm(plan, batch_plan, forward_batch, hidden, residual):
+        if not in_target_native_capture():
+            return False
+        bucket = get_forward().welm_mk_dp8_decode_bucket
+        return (
+            type(bucket) is int
+            and bucket > 0
+            and batch_plan.moe_transport is WelmMoeTransport.DEEPEP_LOW_LATENCY_SCATTERED
+            and plan.role is WelmRunnerRole.TARGET_DP
+            and plan.decode_rs_ag_enabled
+            and plan.attn_tp_size == plan.moe_tp_size == 1
+            and plan.outer_target_dp_size == plan.moe_ep_size == 8
+            and forward_batch.forward_mode.is_decode_or_idle()
+            and forward_batch.spec_info is None
+            and not forward_batch.is_extend_in_batch
+            and hidden.dim() == 2
+            and hidden.shape[0] == bucket
+            and hidden.shape == residual.shape
+            and hidden.device.type == "npu"
+            and residual.device == hidden.device
+            and hidden.dtype == torch.bfloat16
+            and residual.dtype == torch.float32
+        )
+
     def _finish_attention_and_norm(
         self,
         *,
@@ -1425,7 +1451,9 @@ class WelmDpAttentionExecutor:
             # This graph owns both outputs and goes directly to LL MoE.
             # Replay can turn the physical row on or off, so use the live mask.
             invalid_rows = None
-            if (
+            if self._use_dp8_masked_o_norm(
+                plan, batch_plan, forward_batch, attn_output, residual
+            ) or (
                 envs.SGLANG_WELMV4_MK_DECODE_PRE_MOE_MASK_NORM.get()
                 and in_target_native_capture()
                 and envs.SGLANG_WELMV4_MK_DECODE_FAST_PATH.get()

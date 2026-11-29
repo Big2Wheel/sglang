@@ -206,19 +206,34 @@ class TestWelmDP8StockDecode(unittest.TestCase):
 
         dispatch = op("MoeLowLatencyDispatchV2")
 
-        def layer(block):
-            return [op("MatMulV3"), *map(op, block), dispatch, op("GroupedMatmul")]
+        def layer(block, prologue):
+            return [prologue, *map(op, block), dispatch, op("GroupedMatmul")]
 
-        captured = [None, *layer(long), *layer(short), None]
-        ranges = {0: [1, 14], 1: [14, 25]}
+        masked = {"name": ns["_BLOCK1_MASKED_NORM"]}
+        captured = [None, *layer(long, op("MatMulV3")), *layer(short, masked), None]
+        ranges = {0: [1, 12], 1: [12, 21]}
         select = ns["_select_block1_groups"]
-        self.assertEqual(select(captured, ranges, 2), ((2, 12), (15, 23)))
+        self.assertEqual(
+            select(captured, ranges, 2, masked_norm_layers={1}), ((2, 10), (13, 19))
+        )
         with self.assertRaisesRegex(RuntimeError, "complete decoder capture"):
             select(captured, {0: ranges[0]}, 2)
         with self.assertRaisesRegex(RuntimeError, "one stock Dispatch"):
             select([None, dispatch, *captured[2:]], ranges, 2)
         with self.assertRaisesRegex(RuntimeError, "launch order changed"):
-            select([*captured[:11], None, *captured[12:]], ranges, 2)
+            select(
+                [*captured[:9], op("Cast"), *captured[10:]],
+                ranges,
+                2,
+                masked_norm_layers={1},
+            )
+        with self.assertRaisesRegex(RuntimeError, "masked O-Norm boundary changed"):
+            select(
+                [*captured[:12], None, *captured[13:]],
+                ranges,
+                2,
+                masked_norm_layers={1},
+            )
 
     def test_block1_requires_one_exact_pk_and_a_standalone_dispatch(self):
         ns = stock_backend(self.flags).__init__.__globals__
@@ -226,18 +241,29 @@ class TestWelmDP8StockDecode(unittest.TestCase):
         for operators in ns["_BLOCK1_VARIANTS"]:
             names = tuple(f"static_kernel_{name}_a__kernel0" for name in operators)
             end = len(names) + 2
-            join = SimpleNamespace(task_indices=tuple(range(2, end)), kernel_names=names)
-            dispatch = dict(
-                index=end, name="static_kernel_MoeLowLatencyDispatchV2_a", native=object()
+            join = SimpleNamespace(
+                task_indices=tuple(range(2, end)), kernel_names=names
             )
-            audit(SimpleNamespace(steps=[join, dispatch]), ((2, end),))
+            dispatch = dict(
+                index=end,
+                name="static_kernel_MoeLowLatencyDispatchV2_a",
+                native=object(),
+                blocks=28,
+            )
+
+            def graph(steps):
+                return SimpleNamespace(steps=steps, tasks={end: dispatch})
+
+            audit(graph([join, dispatch]), ((2, end),))
             with self.assertRaisesRegex(RuntimeError, "expected 1 exact PKs, found 0"):
-                audit(SimpleNamespace(steps=[dispatch]), ((2, end),))
+                audit(graph([dispatch]), ((2, end),))
             with self.assertRaisesRegex(RuntimeError, "changed the original Dispatch"):
                 audit(
-                    SimpleNamespace(steps=[join, dict(dispatch, host_call=object())]),
+                    graph([join, dict(dispatch, host_call=object())]),
                     ((2, end),),
                 )
+            with self.assertRaisesRegex(RuntimeError, "changed the original Dispatch"):
+                audit(graph([join, dict(dispatch, blocks=32)]), ((2, end),))
 
     def test_opt_scope_matches_all_buckets_and_explicitly_disables_b1_postmoe(self):
         get_router = ROUTER["router_capture_bucket"]

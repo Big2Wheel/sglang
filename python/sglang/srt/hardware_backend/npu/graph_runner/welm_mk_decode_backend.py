@@ -38,7 +38,8 @@ _BLOCK1_OPERATORS = (
     "MoeGatingTopK",
     "MaskedFill",
 )
-_BLOCK1_VARIANTS = (_BLOCK1_OPERATORS + ("Cast", "Cast"), _BLOCK1_OPERATORS)
+_BLOCK1_VARIANTS = (_BLOCK1_OPERATORS, _BLOCK1_OPERATORS[2:])
+_BLOCK1_MASKED_NORM = "mmq_style_norm_after_attn_masked_kernel"
 _DISPATCH = "MoeLowLatencyDispatchV2"
 _COMBINE = "MoeLowLatencyCombineV2"
 _FLASH = "FlashAttn"
@@ -57,13 +58,15 @@ def _sdk_operator(name):
     return name[len(prefix) :].split("_", 1)[0]
 
 
-def _select_block1_groups(signatures, layers, layer_count):
+def _select_block1_groups(signatures, layers, layer_count, *, masked_norm_layers=()):
     """Select only the local interval leading into stock DeepEP Dispatch."""
     if not layer_count or set(layers) != set(range(layer_count)):
         raise RuntimeError("WeLM MK block 1 requires a complete decoder capture")
-    families = tuple(
-        _sdk_operator(row.get("name")) if row else None for row in signatures
-    )
+    names = tuple(row.get("name") if row else None for row in signatures)
+    families = tuple(map(_sdk_operator, names))
+    masked_norm_layers = frozenset(masked_norm_layers)
+    if not masked_norm_layers <= layers.keys():
+        raise RuntimeError("WeLM MK block 1 has unknown O-Norm layers")
     groups = []
     cursor = 0
     for layer in range(layer_count):
@@ -81,18 +84,22 @@ def _select_block1_groups(signatures, layers, layer_count):
                 f"WeLM MK block 1 requires one stock Dispatch in layer {layer}"
             )
         end = dispatches[0]
-        # Some routes cast expert IDs at the DeepEP handoff. Match the
-        # actual recorded suffix, not the captured request count.
-        for variant in _BLOCK1_VARIANTS:
-            begin = end - len(variant)
-            if begin >= start and families[begin:end] == variant:
-                groups.append((begin, end))
-                break
-        else:
+        masked = layer in masked_norm_layers
+        expected = _BLOCK1_VARIANTS[masked]
+        begin = end - len(expected)
+        if begin < start or families[begin:end] != expected:
             raise RuntimeError(
                 f"WeLM MK block 1 launch order changed in layer {layer}: "
-                f"{families[max(start, end - len(_BLOCK1_VARIANTS[0])):end]}"
+                f"expected={expected}, actual={families[max(start, begin - 2):end]}"
             )
+        norm_indices = tuple(
+            i for i in range(start, cursor) if names[i] == _BLOCK1_MASKED_NORM
+        )
+        if norm_indices != ((begin - 1,) if masked else ()):
+            raise RuntimeError(
+                f"WeLM MK block 1 masked O-Norm boundary changed in layer {layer}"
+            )
+        groups.append((begin, end))
     return tuple(groups)
 
 
@@ -108,7 +115,10 @@ def _stock_sdk_step(step, index, operator):
 
 def _audit_block1_groups(graph, groups):
     """Require that each exact group is one PK, still followed by native Dispatch."""
-    expected = {tuple(range(begin, end)): end for begin, end in groups}
+    expected = {
+        tuple(range(begin, end)): (layer, end)
+        for layer, (begin, end) in enumerate(groups)
+    }
     found = set()
     steps = iter(graph.steps)
     for step in steps:
@@ -118,13 +128,19 @@ def _audit_block1_groups(graph, groups):
         if indices not in expected:
             continue
         dispatch = next(steps, None)
+        layer, end = expected[indices]
+        recorded = graph.tasks[end]
         if (
             indices in found
             or len(step.kernel_names) != len(indices)
             or tuple(map(_sdk_operator, step.kernel_names)) not in _BLOCK1_VARIANTS
-            or not _stock_sdk_step(dispatch, expected[indices], _DISPATCH)
+            or not _stock_sdk_step(dispatch, end, _DISPATCH)
+            or dispatch["name"] != recorded["name"]
+            or dispatch["blocks"] != recorded["blocks"]
         ):
-            raise RuntimeError("WeLM MK block 1 changed the original Dispatch boundary")
+            raise RuntimeError(
+                f"WeLM MK block 1 changed the original Dispatch boundary in layer {layer}"
+            )
         found.add(indices)
     if not expected or found != expected.keys():
         raise RuntimeError(
@@ -645,11 +661,19 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         ranges = {}
         block1_groups = ()
         if self._decode_opt:
+            masked_norm_layers = {
+                layer_id
+                for layer_id, layer in enumerate(self._decoder_layers)
+                if layer.self_attn.use_o_norm
+            }
 
             def select_groups(signatures):
                 nonlocal block1_groups
                 block1_groups = _select_block1_groups(
-                    signatures, ranges, self._layer_count
+                    signatures,
+                    ranges,
+                    self._layer_count,
+                    masked_norm_layers=masked_norm_layers,
                 )
                 return block1_groups
 
@@ -760,6 +784,11 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                 shape_key,
                 len(block1_groups),
                 len(graph.steps),
+            )
+            logger.info(
+                "WeLM MK block 1 layer widths: shape=%s widths=%s",
+                shape_key,
+                [end - begin for begin, end in block1_groups],
             )
             logger.info(
                 "welm-mk DP8 KV write audited: bucket=%d steps=%d scopes=%d layers=%s",

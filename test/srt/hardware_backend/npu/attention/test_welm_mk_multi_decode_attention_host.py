@@ -132,6 +132,7 @@ class TestWelmMkMultiRowAttention(unittest.TestCase):
     def set_metadata(self, batch_size, masked):
         self.backend.forward_metadata = NS(
             block_tables=object(), block_tables_swa=object(),
+            welm_dp8_kv_write_layers=None,
             welm_mk_full_out_cache_loc=Vec([0] * batch_size) if masked else None,
             swa_out_cache_loc=Vec([0] * batch_size),
             welm_flash_seqused_q=Vec([0] * batch_size),

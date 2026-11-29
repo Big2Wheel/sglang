@@ -426,10 +426,11 @@ def mmq_style_norm_after_attn(
     if invalid_rows is not None:
         if (
             return_fp32_out
-            or rows != 1
+            or rows < 1
             or hidden_states.dtype != torch.bfloat16
             or residual.dtype != torch.float32
             or hidden_states.device.type != "npu"
+            or residual.device != hidden_states.device
             or invalid_rows.shape != (rows,)
             or invalid_rows.dtype != torch.bool
             or invalid_rows.device != hidden_states.device

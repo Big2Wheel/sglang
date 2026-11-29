@@ -1773,7 +1773,8 @@ class AscendAttnBackend(AttentionBackend):
         """Capture ordinary decode metadata from fixed registry input buffers."""
         metadata = self.forward_metadata
         seq_lens = forward_batch.seq_lens
-        if self._use_welm_mk_decode_fast_path() and seq_lens.shape == (1,):
+        fast_path = self._use_welm_mk_decode_fast_path()
+        if fast_path and seq_lens.shape == (1,):
             from .welm_decode_page_prologue import prepare_page_prologue
 
             prepare_page_prologue(
@@ -1788,6 +1789,29 @@ class AscendAttnBackend(AttentionBackend):
                 metadata.welm_flash_seqused_q,
                 metadata.welm_flash_seqused_kv,
                 self.page_size,
+            )
+            return
+        # This metadata belongs to the optimized DP8 graph even when its
+        # capture-only context has exited and before_launch prepares a replay.
+        if fast_path and seq_lens.shape[0] > 1 and metadata.welm_dp8_kv_write_layers:
+            from .welm_decode_page_prologue import prepare_batched_page_prologue
+
+            prepare_batched_page_prologue(
+                self.req_to_token,
+                forward_batch.req_pool_indices,
+                seq_lens,
+                forward_batch.out_cache_loc,
+                self.full_to_swa_index_mapping,
+                metadata.block_tables,
+                metadata.block_tables_swa,
+                metadata.welm_mk_full_out_cache_loc,
+                metadata.swa_out_cache_loc,
+                metadata.welm_flash_seqused_q,
+                metadata.welm_flash_seqused_kv,
+                self.page_size,
+                dummy_slots=self.graph_metadata["welm_mk_decode_dummy_slots"][
+                    : seq_lens.shape[0]
+                ],
             )
             return
         valid_rows = seq_lens > 0
