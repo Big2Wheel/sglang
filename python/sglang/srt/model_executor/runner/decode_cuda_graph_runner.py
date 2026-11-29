@@ -643,17 +643,18 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             cuda_graph_bs = forward_batch.batch_size
 
+        if not self.disable_padding and cuda_graph_bs > self.max_bs:
+            return False
+        key_size = cuda_graph_bs if self.disable_padding else self._pad_to_bucket(
+            cuda_graph_bs, self.capture_bs
+        )
         graph_key = self._make_graph_key(
-            cuda_graph_bs,
+            key_size,
             stream_idx=get_current_stream_idx() if self.enable_pdmux else None,
             variant_label=self._resolve_lora_variant(forward_batch),
         )
 
-        is_bs_supported = (
-            self.backend.can_run(forward_batch, graph_key)
-            if self.disable_padding
-            else cuda_graph_bs <= self.max_bs
-        )
+        is_bs_supported = self.backend.can_run(forward_batch, graph_key)
 
         if self.require_mlp_sync or welm_request_bs is not None:
             is_bs_supported = is_bs_supported and forward_batch.can_run_dp_cuda_graph
@@ -1123,7 +1124,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 self.backend.capture_one(
                     shape_key,
                     run_once,
-                    capture_inputs=None,
+                    capture_inputs=forward_batch,
                     post_warmup_hook=post_warmup_hook,
                 )
                 if read_done is not None:

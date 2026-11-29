@@ -23,6 +23,10 @@ def welm_native_capture_scope():
         _capturing.reset(token)
 
 
+def welm_native_capture_active() -> bool:
+    return _capturing.get()
+
+
 @cache
 def get_welm_triton_native():
     """Return the public MK binder when Triton supports the MK child ABI."""
@@ -41,7 +45,7 @@ def get_welm_triton_native():
 
 def use_welm_native_triton() -> bool:
     """Use MK Triton only in this backend's forward and with a compatible compiler."""
-    return _capturing.get() and get_welm_triton_native() is not None
+    return welm_native_capture_active() and get_welm_triton_native() is not None
 
 
 class WelmTritonKernel:
@@ -68,7 +72,7 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
         ):
             raise ValueError("megakernel-native requires a WeLMV4 target or draft")
 
-        from megakernel._failure import retain_if_failed
+        from megakernel._failure import quarantine, retain_if_failed
         from megakernel._launch_capture import _library
         from megakernel._runtime import _HOME
 
@@ -76,8 +80,10 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
         self.device = runner.device_module
         self.tp_group = model_runner.tp_group
         self._retain_if_failed = retain_if_failed
+        self._quarantine = quarantine
         self.directory = _HOME / "sglang_native_compile" / str(os.getpid()) / type(runner).__name__
         self._plans = {}
+        self._schedules = {}
 
     def capture_session(self, stream):
         # The runner establishes its device stream before calling the backend.
@@ -97,8 +103,12 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
     ):
         from megakernel._fixed import capture_fixed, prepare_static
         from megakernel.triton import prepare_bindings
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+        from .welm_flash_metadata import DecodeFlashSchedules
 
         self._check_worker()
+        self._release_bucket(shape_key)
+        schedules = None
         key = sha256(repr(shape_key).encode()).hexdigest()[:16]
         directory = self.directory / key
         directory.mkdir(exist_ok=True, parents=True)
@@ -113,6 +123,34 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
 
                 self.device.synchronize()
                 self.tp_group.barrier()
+                if capture_inputs is not None and capture_inputs.forward_mode.is_decode_or_idle():
+                    attention = get_attn_backend()
+                    metadata = getattr(attention, "forward_metadata", None)
+                    if (getattr(attention, "use_welm_flash_attn", False)
+                            and getattr(metadata, "welm_decode_metadata_in_graph", False)):
+                        try:
+                            schedules = DecodeFlashSchedules.capture(metadata, capture_inputs.seq_lens)
+                        except BaseException as exc:
+                            self._quarantine(self, exc)
+                            raise
+                        available = schedules is not None
+                        if getattr(self.tp_group, "world_size", 1) > 1:
+                            import torch
+                            vote = torch.tensor(int(available), dtype=torch.int32, device="cpu")
+                            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN,
+                                                         group=self.tp_group.cpu_group)
+                            available = bool(vote.item())
+                        if not available:
+                            self.device.synchronize()
+                            metadata.welm_flash_schedules_bound = False
+                            metadata.welm_flash_schedules.clear()
+                            return
+                        try:
+                            schedules.replay()
+                            self.device.synchronize()
+                        except BaseException:
+                            self._quarantine(self, schedules)
+                            raise
                 with prepare_bindings():
                     prepare_static(forward_fn, directory)
                 if post_warmup_hook is not None:
@@ -121,13 +159,22 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
                 self.tp_group.barrier()
                 plan = capture_fixed(forward_fn, directory, prepared=True)
         except BaseException:
-            self._retain_if_failed(self, forward_fn, capture_inputs)
+            self._retain_if_failed(self, forward_fn, capture_inputs, schedules)
             raise
 
-        previous = self._plans.get(shape_key)
         self._plans[shape_key] = (plan, capture_inputs)
+        if schedules is not None:
+            self._schedules[shape_key] = schedules
+
+    def _release_bucket(self, shape_key):
+        previous = self._plans.get(shape_key)
         if previous is not None:
+            self.device.synchronize()
             previous[0].reset()
+            del self._plans[shape_key]
+            schedules = self._schedules.pop(shape_key, None)
+            if schedules is not None:
+                schedules.unbind()
 
     def can_run(self, forward_batch, shape_key):
         self._check_worker()
@@ -135,6 +182,13 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
 
     def replay(self, shape_key, static_forward_batch, **kwargs):
         self._check_worker()
+        schedules = self._schedules.get(shape_key)
+        if schedules is not None:
+            try:
+                schedules.replay()
+            except BaseException:
+                self._quarantine(self)
+                raise
         return self._plans[shape_key][0].replay()
 
     def replay_with_input_update(
@@ -149,11 +203,10 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
             cpu_update_input = [{attr_name: seq_lens}]
         plan, _ = self._plans[shape_key]
         plan.update(cpu_update_input=cpu_update_input)
-        return plan.replay()
+        return self.replay(shape_key, None)
 
     def cleanup(self):
         if self._retain_if_failed(self):
             return
-        for plan, _ in self._plans.values():
-            plan.reset()
-        self._plans.clear()
+        for shape_key in tuple(self._plans):
+            self._release_bucket(shape_key)

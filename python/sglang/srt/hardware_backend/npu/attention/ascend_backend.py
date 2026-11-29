@@ -19,6 +19,7 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_fia_nz,
     is_mla_preprocess_enabled,
 )
+from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import welm_native_capture_active
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.radix_attention import AttentionType
@@ -148,6 +149,7 @@ class ForwardMetadata:
     # Read-only schedules shared by equal attention geometries in this forward.
     # Each graph bucket owns its capture outputs; never share across forwards.
     welm_flash_schedules: dict[tuple, torch.Tensor] = field(default_factory=dict)
+    welm_flash_schedules_bound: bool = False
     # Ordinary prefill consumers use one Q per request, unlike source layers.
     welm_flash_mirror_q_lengths: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
@@ -656,6 +658,7 @@ class AscendAttnBackend(AttentionBackend):
         valid_rows: torch.Tensor,
         page_starts: torch.Tensor,
         page_in_bounds: torch.Tensor,
+        page_divisor: Optional[torch.Tensor] = None,
     ) -> None:
         """Gather Full/SWA page heads into fixed graph-owned output tables."""
         valid_pages = valid_rows[:, None] & (page_starts < seq_lens[:, None])
@@ -669,7 +672,15 @@ class AscendAttnBackend(AttentionBackend):
         full_page_locs = torch.where(
             valid_pages, self.req_to_token[req_indices, token_indices], 0
         )
-        metadata.block_tables.copy_(full_page_locs // self.page_size)
+        table = metadata.block_tables
+        if (page_divisor is not None and full_page_locs.device == table.device
+                and full_page_locs.dtype == table.dtype == torch.int32
+                and full_page_locs.shape == table.shape and full_page_locs.is_contiguous()
+                and table.is_contiguous() and torch_npu.get_npu_format(full_page_locs) in (0, 2)
+                and torch_npu.get_npu_format(table) in (0, 2)):
+            torch.ops.aten.floor_divide.out(full_page_locs, page_divisor, out=table)
+        else:
+            table.copy_(full_page_locs // self.page_size)
         if self.is_hybrid_swa:
             # Reuse upstream's page-head gather -> SWA mapping order. Full and
             # SWA share the gather; never materialize a B x context token map.
@@ -785,6 +796,8 @@ class AscendAttnBackend(AttentionBackend):
         )
         schedule = metadata.welm_flash_schedules.get(schedule_key)
         if schedule is None:
+            if metadata.welm_flash_schedules_bound:
+                raise RuntimeError(f"Unprepared decode Flash geometry: {schedule_key}")
             schedule = self._welm_flash_attn_metadata(
                 layer.tp_q_head_num,
                 layer.tp_k_head_num,
@@ -1460,13 +1473,12 @@ class AscendAttnBackend(AttentionBackend):
         )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
-        if self.forward_metadata.welm_decode_metadata_in_graph:
+        metadata = self.forward_metadata
+        if self.use_welm_flash_attn and not metadata.welm_flash_schedules_bound:
+            metadata.welm_flash_schedules.clear()
+            metadata.welm_flash_mirror_q_lengths = None
+        if metadata.welm_decode_metadata_in_graph:
             self._prepare_welm_decode_metadata_device(forward_batch)
-        if self.use_welm_flash_attn:
-            # run_once invokes this for each warmup AND the actual capture.
-            # Capture must record fresh producers, not reuse warmup schedules.
-            self.forward_metadata.welm_flash_schedules.clear()
-            self.forward_metadata.welm_flash_mirror_q_lengths = None
 
     def _prepare_welm_decode_metadata_device(
         self, forward_batch: ForwardBatch
@@ -1482,6 +1494,7 @@ class AscendAttnBackend(AttentionBackend):
             valid_rows,
             self.graph_metadata["welm_decode_page_starts"],
             self.graph_metadata["welm_decode_page_in_bounds"],
+            self.graph_metadata["welm_page_divisor"] if welm_native_capture_active() else None,
         )
 
         if metadata.swa_out_cache_loc is not None:
@@ -1495,8 +1508,9 @@ class AscendAttnBackend(AttentionBackend):
 
         # seq_lens already aliases the registry input; no self-copy is needed.
         # cu_seqlens_q and max_seqlen_q are capture-bucket constants (one Q/row).
-        metadata.welm_flash_seqused_q.copy_(valid_rows)
-        metadata.welm_flash_seqused_kv.copy_(torch.where(valid_rows, seq_lens, 0))
+        if not metadata.welm_flash_schedules_bound:
+            metadata.welm_flash_seqused_q.copy_(valid_rows)
+            metadata.welm_flash_seqused_kv.copy_(torch.where(valid_rows, seq_lens, 0))
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
@@ -1700,6 +1714,7 @@ class AscendAttnBackend(AttentionBackend):
                 )
                 * self.page_size
             )
+            self.graph_metadata["welm_page_divisor"] = torch.tensor(self.page_size, dtype=torch.int32, device="cpu")
             self.graph_metadata["welm_decode_page_starts"] = page_starts
             self.graph_metadata["welm_decode_page_in_bounds"] = (
                 page_starts < self.req_to_token.shape[1]
