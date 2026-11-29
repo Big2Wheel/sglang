@@ -7,6 +7,10 @@ import triton
 import triton.language as tl
 from torch import nn
 
+from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+    WelmTritonKernel,
+    get_welm_triton_native,
+)
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding
 from sglang.srt.layers.utils import MultiPlatformOp
 from sglang.srt.utils import is_npu
@@ -1001,3 +1005,23 @@ class WelmV4InplaceRotaryEmbedding(RotaryEmbedding):
         s += f", max_position_embeddings={self.max_position_embeddings}"
         s += f", base={self.base}, is_neox_style={self.is_neox_style}"
         return s
+
+
+# Bind the MK variants once. Each launch selects its backend in WelmTritonKernel.
+if (native := get_welm_triton_native()) is not None:
+    from megakernel.native.welm.k_rms_norm_child import k_rms_norm_child
+    from megakernel.native.welm.norm_after_attn_child import norm_after_attn_child
+    from megakernel.native.welm.rms_norm_child import rms_norm_child
+
+    mmq_style_norm_after_attn_kernel = WelmTritonKernel(
+        mmq_style_norm_after_attn_kernel,
+        native(child=norm_after_attn_child),
+    )
+    rms_norm_kernel = WelmTritonKernel(
+        rms_norm_kernel,
+        native(child=rms_norm_child),
+    )
+    mmq_style_k_rms_norm_kernel = WelmTritonKernel(
+        mmq_style_k_rms_norm_kernel,
+        native(child=k_rms_norm_child),
+    )

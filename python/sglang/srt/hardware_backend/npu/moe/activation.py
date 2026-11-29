@@ -7,6 +7,9 @@ import torch.nn.functional as F
 from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
+from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+    use_welm_native_triton,
+)
 from sglang.srt.layers.activation import GeluAndMul
 from sglang.srt.runtime_context import get_parallel
 
@@ -77,7 +80,12 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         group_list: torch.Tensor,
         group_list_type: int,
     ):
-        hidden_states, per_token_scale = self._kernel(
+        kernel = self._kernel
+        if use_welm_native_triton():
+            from megakernel.native.welm.swiglu_quant_child import swiglu_quant
+
+            kernel = swiglu_quant
+        hidden_states, per_token_scale = kernel(
             hidden_states, group_list, group_list_type, need_quant=self.need_quant
         )
         if self.need_quant:

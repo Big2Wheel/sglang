@@ -4,6 +4,11 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+    WelmTritonKernel,
+    get_welm_triton_native,
+    use_welm_native_triton,
+)
 from sglang.srt.utils import is_npu
 
 
@@ -1912,6 +1917,9 @@ def welmv4_inplace_rope_npu(
         num_tasks = num_token_blocks * num_head_groups
         num_sms = min(num_tasks, _get_num_sms())
         position_mode = 1 if positions_are_contiguous else 0
+        launch_options = {}
+        if use_welm_native_triton() and position_mode == 0 and not prefill_masked:
+            launch_options["compile_mode"] = "simd"
         _welmv4_inplace_rope_head_parallel_prefill_kernel_npu[(num_sms,)](
             query,
             key,
@@ -1930,6 +1938,7 @@ def welmv4_inplace_rope_npu(
             num_q_heads,
             num_k_heads,
             multibuffer=True,
+            **launch_options,
         )
     elif use_contiguous_mirror:
         num_token_blocks = num_prefill_token_blocks
@@ -2547,6 +2556,17 @@ def welmv4_oe_hash_prefill_4way_npu(
     return output
 
 
+def _welmv4_decode_hash_buffer(batch_size, block_b, device, *, can_pad=True):
+    # In SIMD mode a masked tail can lower to read/modify/write across planes.
+    # Give each tile a disjoint, full-width destination. Consumers slice the
+    # logical prefix of each row, while the launch retains the physical tensor.
+    padded = use_welm_native_triton() and can_pad and block_b == 128 and batch_size > 0
+    pitch = triton.cdiv(batch_size, block_b) * block_b if padded else batch_size
+    storage = torch.empty((_WELMV4_OE_BRANCHES, pitch), dtype=torch.int32, device=device)
+    options = {"PADDED_OUTPUT": True, "compile_mode": "simd"} if padded else {}
+    return storage, options
+
+
 def welmv4_oe_hash_decode_4way_npu(
     input_ids: torch.Tensor,
     token_table: torch.Tensor,
@@ -2567,10 +2587,8 @@ def welmv4_oe_hash_decode_4way_npu(
         or column_starts.numel() < batch_size
     ):
         raise ValueError("decode metadata must contain at least batch_size entries")
-    output = torch.empty(
-        (_WELMV4_OE_BRANCHES, batch_size),
-        dtype=torch.int32,
-        device=input_ids.device,
+    output, options = _welmv4_decode_hash_buffer(
+        batch_size, block_b, input_ids.device, can_pad=token_table.numel() > 0
     )
     if batch_size == 0:
         return output
@@ -2593,8 +2611,9 @@ def welmv4_oe_hash_decode_4way_npu(
         OE_V3=oe_v3,
         HASH_MUL=_WELMV4_OE_HASH_MULTIPLIER,
         BLOCK_B=block_b,
+        **options,
     )
-    return output
+    return output[:, :batch_size] if output.shape[1] != batch_size else output
 
 
 def welmv4_oe_hash_explicit_history_4way_npu(
@@ -2613,10 +2632,8 @@ def welmv4_oe_hash_explicit_history_4way_npu(
     batch_size = current.numel()
     if previous1.numel() != batch_size or previous2.numel() != batch_size:
         raise ValueError("draft-local OE history must have one row per token")
-    output = torch.empty(
-        (_WELMV4_OE_BRANCHES, batch_size),
-        dtype=torch.int32,
-        device=current.device,
+    output, options = _welmv4_decode_hash_buffer(
+        batch_size, block_b, current.device
     )
     if batch_size == 0:
         return output
@@ -2637,8 +2654,9 @@ def welmv4_oe_hash_explicit_history_4way_npu(
         OE_V3=oe_v3,
         HASH_MUL=_WELMV4_OE_HASH_MULTIPLIER,
         BLOCK_B=block_b,
+        **options,
     )
-    return output
+    return output[:, :batch_size] if output.shape[1] != batch_size else output
 
 
 def welmv4_token_table_ragged_update_npu(
@@ -2792,4 +2810,93 @@ def inplace_sigmoid_mul_npu(
         y_flattened.stride(0),
         y_flattened.stride(1),
         BLOCK_SIZE=BLOCK_SIZE
+    )
+
+
+# Bind the MK variants once. Each launch selects its backend in WelmTritonKernel.
+if (native := get_welm_triton_native()) is not None:
+    from megakernel.native.welm.decode_rope_child import decode_rope_child
+    from megakernel.native.welm.fused_rms_norm_child import (
+        fused_rms_norm_false_false_child,
+        fused_rms_norm_false_false_multirow_child,
+        fused_rms_norm_true_true_child,
+        fused_rms_norm_true_true_multirow_child,
+    )
+    from megakernel.native.welm.oe_decode_child import (
+        _welmv4_oe_hash_prefill_4way_kernel_mk,
+        _welmv4_oe_hash_decode_4way_kernel_mk,
+        _welmv4_oe_hash_explicit_history_4way_kernel_mk,
+        _welmv4_token_table_ragged_update_kernel_mk,
+        _welmv4_token_table_decode_update_kernel_mk,
+        _welmv4_token_table_spec_accept_update_kernel_mk,
+        oe_hash_decode_4way_child,
+        oe_hash_explicit_history_4way_child,
+        oe_hash_prefill_4way_child,
+        token_table_decode_update_child,
+        token_table_ragged_update_child,
+        token_table_spec_accept_update_child,
+    )
+    from megakernel.native.welm.sigmoid_mul_child import sigmoid_mul_child
+
+    _welmv4_fused_rms_norm_true_true_kernel_npu = WelmTritonKernel(
+        _welmv4_fused_rms_norm_true_true_kernel_npu,
+        native(child=fused_rms_norm_true_true_child),
+    )
+    _welmv4_fused_rms_norm_true_true_multirow_kernel_npu = WelmTritonKernel(
+        _welmv4_fused_rms_norm_true_true_multirow_kernel_npu,
+        native(child=fused_rms_norm_true_true_multirow_child),
+    )
+    _welmv4_fused_rms_norm_false_false_kernel_npu = WelmTritonKernel(
+        _welmv4_fused_rms_norm_false_false_kernel_npu,
+        native(child=fused_rms_norm_false_false_child),
+    )
+    _welmv4_fused_rms_norm_false_false_multirow_kernel_npu = WelmTritonKernel(
+        _welmv4_fused_rms_norm_false_false_multirow_kernel_npu,
+        native(child=fused_rms_norm_false_false_multirow_child),
+    )
+    _welmv4_inplace_rope_kernel_npu = WelmTritonKernel(
+        _welmv4_inplace_rope_kernel_npu,
+        native(child=decode_rope_child),
+    )
+    _welmv4_inplace_rope_prefill_kernel_npu = WelmTritonKernel(
+        _welmv4_inplace_rope_prefill_kernel_npu,
+        native(),
+    )
+    _welmv4_inplace_rope_head_parallel_prefill_kernel_npu = WelmTritonKernel(
+        _welmv4_inplace_rope_head_parallel_prefill_kernel_npu,
+        native(),
+    )
+    _welmv4_oe_hash_prefill_4way_kernel = WelmTritonKernel(
+        _welmv4_oe_hash_prefill_4way_kernel,
+        native(child=oe_hash_prefill_4way_child),
+        mk_global=_welmv4_oe_hash_prefill_4way_kernel_mk,
+    )
+    _welmv4_oe_hash_decode_4way_kernel = WelmTritonKernel(
+        _welmv4_oe_hash_decode_4way_kernel,
+        native(child=oe_hash_decode_4way_child),
+        mk_global=_welmv4_oe_hash_decode_4way_kernel_mk,
+    )
+    _welmv4_oe_hash_explicit_history_4way_kernel = WelmTritonKernel(
+        _welmv4_oe_hash_explicit_history_4way_kernel,
+        native(child=oe_hash_explicit_history_4way_child),
+        mk_global=_welmv4_oe_hash_explicit_history_4way_kernel_mk,
+    )
+    _welmv4_token_table_ragged_update_kernel = WelmTritonKernel(
+        _welmv4_token_table_ragged_update_kernel,
+        native(child=token_table_ragged_update_child),
+        mk_global=_welmv4_token_table_ragged_update_kernel_mk,
+    )
+    _welmv4_token_table_decode_update_kernel = WelmTritonKernel(
+        _welmv4_token_table_decode_update_kernel,
+        native(child=token_table_decode_update_child),
+        mk_global=_welmv4_token_table_decode_update_kernel_mk,
+    )
+    _welmv4_token_table_spec_accept_update_kernel = WelmTritonKernel(
+        _welmv4_token_table_spec_accept_update_kernel,
+        native(child=token_table_spec_accept_update_child),
+        mk_global=_welmv4_token_table_spec_accept_update_kernel_mk,
+    )
+    sigmoid_mul_kernel_npu = WelmTritonKernel(
+        sigmoid_mul_kernel_npu,
+        native(child=sigmoid_mul_child),
     )
