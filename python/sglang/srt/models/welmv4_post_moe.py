@@ -38,10 +38,10 @@ def _welm_postmoe_add_mask_rows(
 
 
 def merge_and_mask(expert, shared, invalid, *, batched=False):
-    supported_rows = (2, 4, 8) if batched else (1,)
     if (
         expert.dim() != 2
-        or expert.shape[0] not in supported_rows
+        or expert.shape[0] < 1
+        or (not batched and expert.shape[0] != 1)
         or expert.shape[-1] == 0
         or expert.shape != shared.shape
         or invalid.shape != expert.shape[:1]
@@ -55,5 +55,5 @@ def merge_and_mask(expert, shared, invalid, *, batched=False):
         raise RuntimeError("WeLMV4 Post-MoE fusion requires contiguous BF16 Decode rows")
     rows, hidden = expert.shape
     block = 512
-    kernel = _welm_postmoe_add_mask_rows if batched else _welm_postmoe_add_mask
+    kernel = _welm_postmoe_add_mask_rows if rows > 1 else _welm_postmoe_add_mask
     kernel[(rows * triton.cdiv(hidden, block),)](expert, shared, invalid, hidden, block)

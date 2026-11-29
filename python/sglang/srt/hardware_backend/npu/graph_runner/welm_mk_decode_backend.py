@@ -5,7 +5,7 @@ import logging
 import os
 import shutil
 import tempfile
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import fields
 from pathlib import Path
 
@@ -24,7 +24,202 @@ from sglang.srt.utils.nvtx_utils import profile_range
 
 logger = logging.getLogger(__name__)
 
-_WELM_DIRECT_DECODE_BUCKETS = (1, 2, 4, 8)
+_DECODE_OPT = "WELM_MK_DECODE_OPT"
+# Only the legacy non-DP8 policy still uses these fixed capture widths.
+_LEGACY_MULTIROW_DECODE_BUCKETS = (2, 4, 8)
+_BLOCK1_OPERATORS = (
+    "MaskedFill",
+    "MaskedFill",
+    "MatMulV3",
+    "SwiGlu",
+    "MatMulV3",
+    "MatMulV3",
+    "MoeGatingTopK",
+    "MaskedFill",
+)
+_BLOCK1_VARIANTS = (_BLOCK1_OPERATORS + ("Cast", "Cast"), _BLOCK1_OPERATORS)
+_DISPATCH = "MoeLowLatencyDispatchV2"
+_COMBINE = "MoeLowLatencyCombineV2"
+_FLASH = "FlashAttn"
+_DP8_KV_WRITE_KERNEL = "_welmv4_batched_decode_kv_prologue_kernel"
+_DP8_KV_REPLACED_OPERATORS = (
+    "mmq_style_k_rms_norm_",
+    "_welmv4_inplace_rope_",
+    "static_kernel_ScatterPaKvCache_",
+)
+
+
+def _sdk_operator(name):
+    prefix = "static_kernel_"
+    if not isinstance(name, str) or not name.startswith(prefix):
+        return None
+    return name[len(prefix) :].split("_", 1)[0]
+
+
+def _select_block1_groups(signatures, layers, layer_count):
+    """Select only the local interval leading into stock DeepEP Dispatch."""
+    if not layer_count or set(layers) != set(range(layer_count)):
+        raise RuntimeError("WeLM MK block 1 requires a complete decoder capture")
+    families = tuple(
+        _sdk_operator(row.get("name")) if row else None for row in signatures
+    )
+    groups = []
+    cursor = 0
+    for layer in range(layer_count):
+        bounds = layers[layer]
+        if len(bounds) != 2 or not cursor <= bounds[0] < bounds[1] <= len(families):
+            raise RuntimeError(
+                f"WeLM MK block 1 has invalid capture bounds for layer {layer}"
+            )
+        start, cursor = bounds
+        dispatches = [
+            index for index in range(start, cursor) if families[index] == _DISPATCH
+        ]
+        if len(dispatches) != 1:
+            raise RuntimeError(
+                f"WeLM MK block 1 requires one stock Dispatch in layer {layer}"
+            )
+        end = dispatches[0]
+        # Some routes cast expert IDs at the DeepEP handoff. Match the
+        # actual recorded suffix, not the captured request count.
+        for variant in _BLOCK1_VARIANTS:
+            begin = end - len(variant)
+            if begin >= start and families[begin:end] == variant:
+                groups.append((begin, end))
+                break
+        else:
+            raise RuntimeError(
+                f"WeLM MK block 1 launch order changed in layer {layer}: "
+                f"{families[max(start, end - len(_BLOCK1_VARIANTS[0])):end]}"
+            )
+    return tuple(groups)
+
+
+def _stock_sdk_step(step, index, operator):
+    return (
+        isinstance(step, dict)
+        and step.get("index") == index
+        and _sdk_operator(step.get("name")) == operator
+        and "native" in step
+        and not any(key in step for key in ("host_call", "collective"))
+    )
+
+
+def _audit_block1_groups(graph, groups):
+    """Require that each exact group is one PK, still followed by native Dispatch."""
+    expected = {tuple(range(begin, end)): end for begin, end in groups}
+    found = set()
+    steps = iter(graph.steps)
+    for step in steps:
+        if isinstance(step, dict):
+            continue
+        indices = tuple(step.task_indices)
+        if indices not in expected:
+            continue
+        dispatch = next(steps, None)
+        if (
+            indices in found
+            or len(step.kernel_names) != len(indices)
+            or tuple(map(_sdk_operator, step.kernel_names)) not in _BLOCK1_VARIANTS
+            or not _stock_sdk_step(dispatch, expected[indices], _DISPATCH)
+        ):
+            raise RuntimeError("WeLM MK block 1 changed the original Dispatch boundary")
+        found.add(indices)
+    if not expected or found != expected.keys():
+        raise RuntimeError(
+            f"WeLM MK block 1 expected {len(expected)} exact PKs, found {len(found)}"
+        )
+
+
+def _audit_dp8_kv_write(graph, ranges, layers, bindings):
+    """Require one real KV writer per layer and the original Flash/EP boundaries."""
+    physical_layers = {physical for physical, _ in layers.values()}
+    if set(layers) != set(ranges) or set(bindings) != physical_layers:
+        raise RuntimeError("WeLM DP8 KV write requires complete physical layer bindings")
+    launches, global_steps = {}, {}
+    for position, step in enumerate(graph.steps):
+        if isinstance(step, dict):
+            records = ((step["index"], step["name"]),) if "native" in step else ()
+            if records:
+                global_steps[step["index"]] = step
+        else:
+            records = zip(step.task_indices, step.kernel_names, strict=True)
+        for index, name in records:
+            if index in launches:
+                raise RuntimeError("Duplicate WeLM DP8 KV launch attribution")
+            launches[index] = (name, position)
+
+    writers = {
+        index for index, (name, _) in launches.items() if name == _DP8_KV_WRITE_KERNEL
+    }
+    audit, observed, bank_slots, cache_ptrs = [], set(), {}, set()
+    for layer, (physical, bank) in sorted(layers.items()):
+        begin, end = ranges[layer]
+        in_layer = {
+            index: launches[index] for index in range(begin, end) if index in launches
+        }
+        selected = writers.intersection(in_layer)
+        if len(selected) != 1 or any(
+            name.startswith(_DP8_KV_REPLACED_OPERATORS) for name, _ in in_layer.values()
+        ):
+            raise RuntimeError(
+                f"WeLM DP8 KV write did not replace the original chain at layer {physical}"
+            )
+        boundaries = []
+        for operator in (_FLASH, _DISPATCH, _COMBINE):
+            indices = [
+                i for i, (name, _) in in_layer.items() if _sdk_operator(name) == operator
+            ]
+            if len(indices) != 1 or not _stock_sdk_step(
+                global_steps.get(indices[0]), indices[0], operator
+            ):
+                raise RuntimeError(
+                    f"WeLM DP8 KV write changed {operator} at layer {physical}"
+                )
+            boundaries.append(in_layer[indices[0]][1])
+        index = selected.pop()
+        writer = global_steps.get(index)
+        flash, dispatch, combine = boundaries
+        if (
+            not writer
+            or writer["native"][0] is not None
+            or writer.get("reason") != "exact recorded Triton global, workspace-free"
+            or not in_layer[index][1] < flash < dispatch < combine
+            or index in observed
+        ):
+            raise RuntimeError(
+                f"WeLM DP8 KV write is not an independent pre-Flash launch at layer {physical}"
+            )
+        binding = bindings[physical]
+        slot = binding["slot"]
+        caches = {binding["key"], binding["value"]}
+        pointers = caches | {slot, binding["packed_q"]}
+        image = graph.images[index].data
+        if (
+            binding["bank"] != bank
+            or binding["bytes_per_slot"] != 2048
+            or len(pointers) != 4
+            or 0 in pointers
+            or caches & cache_ptrs
+            or bank_slots.setdefault(bank, slot) != slot
+            or any(pointer.to_bytes(8, "little") not in image for pointer in pointers)
+        ):
+            raise RuntimeError(f"Unexpected WeLM DP8 KV packet bindings at layer {physical}")
+        cache_ptrs.update(caches)
+        observed.add(index)
+        audit.append(
+            {
+                "ordinal": layer,
+                "physical_layer": physical,
+                "bank": bank,
+                "pool_layer": binding["pool_layer"],
+                "kernel_launch": index,
+                "planned_kv_bytes_per_row": binding["bytes_per_slot"],
+            }
+        )
+    if observed != writers or len(set(bank_slots.values())) != len(bank_slots):
+        raise RuntimeError("WeLM DP8 KV write has an unowned launch or aliases Full/SWA slot maps")
+    return audit
 
 
 class WelmMKDecodeBackend(NPUCudaGraphBackend):
@@ -90,20 +285,24 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         ):
             raise ValueError("Fixed WeLM MegaKernel Decode requires Decode RS/AG without MTP")
         self._stock_dp8_decode = direct_replay and args.dp_size == 8
+        self._decode_opt = False
         if self._stock_dp8_decode:
             self._validate_stock_dp8_decode(runner)
-        router_fusion = os.getenv("WELM_DP8_ROUTER_FUSION", "0")
-        if router_fusion not in ("0", "1"):
-            raise ValueError("WELM_DP8_ROUTER_FUSION must be 0 or 1")
-        self._fuse_router = router_fusion == "1"
-        if self._fuse_router and not self._stock_dp8_decode:
-            raise ValueError("WeLM Router fusion requires megakernel-native DP8")
-        postmoe_fusion = os.getenv("WELM_DP8_POSTMOE_FUSION", "0")
-        if postmoe_fusion not in ("0", "1"):
-            raise ValueError("WELM_DP8_POSTMOE_FUSION must be 0 or 1")
-        self._fuse_postmoe = postmoe_fusion == "1"
-        if self._fuse_postmoe and not self._stock_dp8_decode:
-            raise ValueError("WeLM PostMoE fusion requires megakernel-native DP8")
+            value = os.getenv(_DECODE_OPT, "1")
+            if value not in ("0", "1"):
+                raise ValueError(f"{_DECODE_OPT} must be 0 or 1")
+            self._decode_opt = value == "1"
+        if self._decode_opt and (
+            not self._layer_count
+            or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+            or runner.model_runner.dtype != torch.bfloat16
+            or args.quantization is not None
+            or "950" not in self._device_module.get_device_name(self._device_id)
+        ):
+            raise ValueError(
+                "Optimized WeLM MK Decode requires Ascend 950, unquantized BF16, "
+                "single-stream DP8EP8 and a complete decoder stack"
+            )
         self._native_router_sigmoid = envs.SGLANG_WELMV4_MK_DECODE_TOPK_MODE3.get()
         if self._native_router_sigmoid or envs.SGLANG_WELMV4_MK_DECODE_FLASH_KV_BOUND.get():
             if (
@@ -237,22 +436,24 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                 "without TBO/SBO or LoRA"
             )
         buckets = runner.capture_bs
-        if not buckets or any(bs not in _WELM_DIRECT_DECODE_BUCKETS for bs in buckets):
+        if not buckets or any(type(bs) is not int or bs < 1 for bs in buckets):
             raise ValueError(
-                "WeLM DP8 MegaKernel Decode capture buckets must come from 1, 2, 4, 8"
+                "WeLM DP8 MegaKernel Decode capture buckets must be positive integers"
             )
         capacity = model_runner.welm_decode_ll_dispatch_capacity
         local_requests = model_runner.max_running_requests
-        if capacity is None or not 0 < local_requests <= max(buckets) <= capacity:
+        largest = max(buckets)
+        if capacity is None or not 0 < local_requests <= largest <= capacity:
             raise ValueError(
                 "WeLM DP8 MegaKernel Decode requires effective per-rank max running "
                 "requests <= largest captured bucket <= DeepEP LL per-rank capacity; "
-                f"got {local_requests}, {max(buckets)}, {capacity}"
+                f"got {local_requests}, {largest}, {capacity}"
             )
-
-    def _use_postmoe_fusion(self, bucket):
-        # Keep the original single-row fused kernel for B1, even when enabled.
-        return self._fuse_postmoe and bucket in _WELM_DIRECT_DECODE_BUCKETS[1:]
+        if largest > 1 and largest >= model_runner.page_size:
+            raise ValueError(
+                "WeLM DP8 MegaKernel Decode requires max(capture_bs) < page_size "
+                f"for distinct padding slots; got {largest} and {model_runner.page_size}"
+            )
 
     def _decode_capture_options(self, bucket):
         single_row = bucket == 1
@@ -260,7 +461,7 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
             # Start with the stock SDK policy on every DP8 bucket, without the
             # DP4 single-row capture substitutions.
             options = dict(welm_stock_decode_replay=True, welm_decode_batch_size=bucket)
-            if self._fuse_router:
+            if self._decode_opt:
                 options["welm_fuse_router"] = True
             return options
         options = {}
@@ -269,6 +470,28 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         if self.uses_fixed_decode_prologue and not single_row:
             options["welm_decode_batch_size"] = bucket
         return options
+
+    def _dp8_kv_write_layers(self):
+        layers = {}
+        for ordinal, layer in enumerate(self._decoder_layers):
+            attn = layer.self_attn.attn
+            layers[ordinal] = (
+                attn.layer_id,
+                "SWA" if self._attn_backend._is_swa_layer(attn) else "Full",
+            )
+        if len({physical for physical, _ in layers.values()}) != len(layers):
+            raise RuntimeError("Duplicate physical layer ID in WeLM DP8 KV write")
+        return layers
+
+    @contextmanager
+    def _decode_capture_scope(self, bucket):
+        if not self._stock_dp8_decode:
+            yield
+            return
+        with router_capture_scope(
+            bucket if self._decode_opt else None
+        ), postmoe_capture_scope(bucket if self._decode_opt else 0):
+            yield
 
     @contextmanager
     def capture_session(self, stream):
@@ -320,13 +543,20 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
 
         bucket = shape_key.size
         single_row = bucket == 1
-        if self.uses_fixed_decode_prologue and not single_row and (
-            not self._direct_replay or bucket not in _WELM_DIRECT_DECODE_BUCKETS
+        if (
+            self.uses_fixed_decode_prologue
+            and not single_row
+            and not self._stock_dp8_decode
+            and (not self._direct_replay or bucket not in _LEGACY_MULTIROW_DECODE_BUCKETS)
         ):
             raise ValueError(
                 "Multi-row WeLM MegaKernel Decode requires direct replay "
-                "and a capture bucket of 2, 4, or 8"
+                "and a capture bucket of 2, 4, or 8 outside DP8"
             )
+        if self._decode_opt and (
+            shape_key.stream_idx is not None or shape_key.variant_label is not None
+        ):
+            raise ValueError("Optimized WeLM MK Decode requires a fixed, single-stream shape")
         scope_options = self._decode_capture_options(bucket)
         # The runner owns and initializes the fixed inputs, attention metadata,
         # scratch KV slots, and DeepEP mode. Capture is entered in the same
@@ -338,17 +568,11 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                 return forward_fn()
 
         capture_forward = forward_fn if ep_scope is None else capture_ep_forward
-        fuse_postmoe = self._use_postmoe_fusion(bucket)
-        if self._fuse_router or fuse_postmoe:
+        if self._stock_dp8_decode:
             unwrapped = capture_forward
 
             def capture_forward():
-                with (
-                    router_capture_scope(bucket)
-                    if self._fuse_router
-                    else nullcontext(),
-                    postmoe_capture_scope(bucket) if fuse_postmoe else nullcontext(),
-                ):
+                with self._decode_capture_scope(bucket):
                     return unwrapped()
 
         def capture_outputs():
@@ -377,6 +601,12 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
             or metadata.seq_lens is not capture_inputs.seq_lens
         ):
             raise RuntimeError("Device page prologue requires ordinary, fixed Decode inputs")
+        kv_layers = self._dp8_kv_write_layers() if self._decode_opt else {}
+        kv_bindings = {}
+        if kv_layers:
+            metadata.welm_dp8_kv_write_layers = frozenset(
+                physical for physical, _ in kv_layers.values()
+            )
         metadata.welm_mk_schedule_recipes = {}
         metadata.welm_mk_schedule_bootstrap = True
         try:
@@ -407,6 +637,17 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
             "welm-mk-target record shape=%s layers=%s", shape_key, self._layer_count
         )
         ranges = {}
+        block1_groups = ()
+        if self._decode_opt:
+
+            def select_groups(signatures):
+                nonlocal block1_groups
+                block1_groups = _select_block1_groups(
+                    signatures, ranges, self._layer_count
+                )
+                return block1_groups
+
+            scope_options["native_groups"] = select_groups
         hooks = []
         for layer_id, layer in enumerate(self._decoder_layers):
 
@@ -428,6 +669,8 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                 # buffers. Exclude only the producers from the MK recorder:
                 # replay enqueues them before the model, via ACL or directly.
                 metadata.welm_mk_defer_page_prologue = page_prologue
+                if kv_layers:
+                    metadata.welm_dp8_kv_write_bindings = kv_bindings
                 with LowerConcats():
                     graph = capture_fixed(
                         capture_outputs,
@@ -448,6 +691,8 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                     )
             finally:
                 metadata.welm_mk_defer_page_prologue = False
+                if kv_layers:
+                    metadata.welm_dp8_kv_write_bindings = None
                 for hook in hooks:
                     hook.remove()
         except Exception:
@@ -489,6 +734,33 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
             graph.reset()
             raise RuntimeError(
                 f"WeLM target graph contains unsupported host work: {summary}"
+            )
+        if self._stock_dp8_decode:
+            logger.info(
+                "WeLM MK Decode layout: shape=%s steps=%d scopes=%d",
+                shape_key,
+                len(graph.steps),
+                graph.scope_count,
+            )
+        if self._decode_opt:
+            try:
+                _audit_block1_groups(graph, block1_groups)
+                kv_audit = _audit_dp8_kv_write(graph, ranges, kv_layers, kv_bindings)
+            except Exception:
+                graph.reset()
+                raise
+            logger.info(
+                "WeLM MK block 1 audited: shape=%s joined_layers=%d total_steps=%d",
+                shape_key,
+                len(block1_groups),
+                len(graph.steps),
+            )
+            logger.info(
+                "welm-mk DP8 KV write audited: bucket=%d steps=%d scopes=%d layers=%s",
+                bucket,
+                len(graph.steps),
+                graph.scope_count,
+                json.dumps(kv_audit, separators=(",", ":")),
             )
         if ep_scope is not None:
             try:

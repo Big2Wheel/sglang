@@ -231,6 +231,9 @@ class ForwardMetadata:
     welm_decode_metadata_in_graph: bool = False
     # Multi-row MK Decode routes padded writes to distinct reserved slots.
     welm_mk_full_out_cache_loc: Optional[torch.Tensor] = None
+    # Selected by the stock DP8 MK capture, never mutated at replay.
+    welm_dp8_kv_write_layers: frozenset[int] = frozenset()
+    welm_dp8_kv_write_bindings: Optional[dict] = None
 
     # Read-only schedules shared by equal attention geometries in this forward.
     # Each graph bucket owns its capture outputs; never share across forwards.
@@ -802,8 +805,9 @@ class AscendAttnBackend(AttentionBackend):
         eps: float,
         positions: torch.Tensor,
         cos_sin: torch.Tensor,
+        batched: bool = False,
     ) -> torch.Tensor:
-        """Write the selected BF16 fake Decode pool slot, then let Flash read it."""
+        """Write the selected fixed BF16 Decode pool slot, then let Flash read it."""
         from .welm_decode_kv_prologue import fused_fixed_decode_kv_prologue
         from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMHATokenToKVPool
 
@@ -816,15 +820,30 @@ class AscendAttnBackend(AttentionBackend):
             or self.use_mla
             or not self.use_fia
             or not self.is_hybrid_swa
-            or self.page_size != 128
+            or (not batched and self.page_size != 128)
             or layer.is_cross_attention
             or not isinstance(pool, SWAKVPool)
             or pool.layer_transfer_counter is not None
         ):
-            raise RuntimeError("Fixed WeLM KV prologue requires the existing fake Decode page metadata")
+            raise RuntimeError("Fixed WeLM KV prologue requires fixed Decode page metadata")
         layer_id_in_pool, is_swa = pool.layers_mapping[layer.layer_id]
         inner_pool = pool.swa_kv_pool if is_swa else pool.full_kv_pool
-        slot = metadata.swa_out_cache_loc if is_swa else forward_batch.out_cache_loc
+        rows = forward_batch.batch_size if batched else 1
+        if batched and (
+            rows < 1
+            or layer.layer_id not in metadata.welm_dp8_kv_write_layers
+            or (rows > 1 and (
+                rows >= self.page_size or metadata.welm_mk_full_out_cache_loc is None
+            ))
+        ):
+            raise RuntimeError("Missing fixed DP8 KV write geometry or Full slot map")
+        if is_swa:
+            slot = metadata.swa_out_cache_loc
+        elif batched and metadata.welm_mk_full_out_cache_loc is not None:
+            # Use the same page-zero per-row padding slot as stock ScatterPa.
+            slot = metadata.welm_mk_full_out_cache_loc
+        else:
+            slot = forward_batch.out_cache_loc
         if (
             type(inner_pool) is not NPUMHATokenToKVPool
             or not inner_pool.use_fia
@@ -837,7 +856,7 @@ class AscendAttnBackend(AttentionBackend):
             or inner_pool.store_dtype != torch.bfloat16
             or slot is None
             or slot.dtype != torch.int32
-            or slot.shape != (1,)
+            or slot.shape != (rows,)
         ):
             raise RuntimeError("Fixed WeLM KV prologue requires the BF16 ScatterPa NORMAL INT32 slot ABI")
         key_cache, value_cache = pool.get_kv_buffer(layer.layer_id)
@@ -870,6 +889,33 @@ class AscendAttnBackend(AttentionBackend):
             )
             seen_pools.add((stage, is_swa))
         q_shape = q.shape
+        if batched:
+            from .welm_decode_kv_prologue import fused_batched_decode_kv_prologue
+
+            packed_q = fused_batched_decode_kv_prologue(
+                q.view(rows, layer.tp_q_head_num, layer.qk_head_dim),
+                raw_k.view(rows, layer.tp_k_head_num, layer.qk_head_dim),
+                raw_v.view(rows, layer.tp_v_head_num, layer.v_head_dim),
+                gamma, positions, cos_sin, slot, key_cache, value_cache, eps,
+            )
+            if metadata.welm_dp8_kv_write_bindings is not None:
+                # Bind the final graph to the physical Full/SWA slot and owners.
+                bindings = metadata.welm_dp8_kv_write_bindings
+                if layer.layer_id in bindings:
+                    raise RuntimeError("Duplicate KV write binding for a physical layer")
+                bindings[layer.layer_id] = {
+                    "bank": "SWA" if is_swa else "Full",
+                    "pool_layer": local_layer,
+                    "slot": slot.data_ptr(),
+                    "key": key_cache.data_ptr(),
+                    "value": value_cache.data_ptr(),
+                    "packed_q": packed_q.data_ptr(),
+                    "bytes_per_slot": (
+                        key_cache.shape[-1] * key_cache.shape[-2] * key_cache.element_size()
+                        + value_cache.shape[-1] * value_cache.shape[-2] * value_cache.element_size()
+                    ),
+                }
+            return packed_q.view(q_shape)
         return fused_fixed_decode_kv_prologue(
             q.view(1, layer.tp_q_head_num, layer.qk_head_dim),
             raw_k.view(1, layer.tp_k_head_num, layer.qk_head_dim),

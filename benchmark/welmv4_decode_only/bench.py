@@ -28,7 +28,7 @@ def run(
     if ready is not None:
         ready.wait(timeout)
     start = time.monotonic_ns()
-    first = last = seen = prompt = None
+    first = first_count = last = seen = prompt = None
     token_ids = []
     with urllib.request.urlopen(request, timeout=timeout) as response:
         for line in response:
@@ -53,17 +53,22 @@ def run(
                 else:
                     raise ValueError(f"Missing output IDs: {len(ids)=} {count=} {seen=}")
                 if first is None:
-                    if count != 1:
-                        raise ValueError(f"First stream chunk had {count} tokens")
-                    first = t
+                    # SSE delivery may combine pending tokens into one event.
+                    # The client has no individual timestamps for those IDs.
+                    first, first_count = t, count
                 last, seen = t, count
     if seen != output_len or prompt != input_len or len(token_ids) != output_len:
         raise ValueError(f"Expected {input_len}/{output_len}, saw {prompt}/{seen}/{len(token_ids)} IDs")
+    timed_tokens = seen - first_count
+    if timed_tokens <= 0 or last <= first:
+        raise ValueError("No observable Decode interval after the first stream chunk")
     elapsed = (last - first) / 1e9
     return {"seed": seed, "input_tokens": prompt, "output_tokens": seen,
             "fake_ttft_ms": (first - start) / 1e6,
-            "tpot_ms": 1000 * elapsed / (seen - 1),
-            "decode_tokens_per_s": (seen - 1) / elapsed,
+            "first_token_ns": first, "last_token_ns": last,
+            "first_stream_tokens": first_count, "timed_decode_tokens": timed_tokens,
+            "tpot_ms": 1000 * elapsed / timed_tokens,
+            "decode_tokens_per_s": timed_tokens / elapsed,
             "output_sha256": hashlib.sha256(json.dumps(token_ids).encode()).hexdigest(), "output_token_ids": token_ids}
 
 

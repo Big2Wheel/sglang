@@ -23,6 +23,8 @@ POSTMOE = run_path(str(SRT / "layers/welmv4_mk_triton.py"))
 class NativeBackendStub:
     def __init__(self, runner):
         self._enable_torch_compile = False
+        self._device_module = SimpleNamespace(get_device_name=lambda _: runner.device_name)
+        self._device_id = 0
 
 
 def stock_backend(flags):
@@ -44,9 +46,11 @@ def stock_backend(flags):
         json=json,
         logging=logging,
         os=os,
+        postmoe_capture_scope=POSTMOE["postmoe_capture_scope"],
+        router_capture_scope=ROUTER["router_capture_scope"],
         tempfile=tempfile,
         target_native_capture=lambda: lambda f: f,
-        torch=SimpleNamespace(no_grad=lambda: lambda f: f),
+        torch=SimpleNamespace(no_grad=lambda: lambda f: f, bfloat16="bfloat16"),
     )
     exec(compile(tree, str(BACKEND), "exec"), namespace)
     return namespace["WelmMKDecodeBackend"]
@@ -74,6 +78,7 @@ class TestWelmDP8StockDecode(unittest.TestCase):
                 "SGLANG_WELMV4_MK_DECODE_KV_PROLOGUE",
                 "SGLANG_DEEPEP_NORMAL_USE_ALLTOALL",
                 "SGLANG_SCHEDULER_SKIP_ALL_GATHER",
+                "SGLANG_NPU_USE_MULTI_STREAM",
             ),
             False,
         )
@@ -98,6 +103,7 @@ class TestWelmDP8StockDecode(unittest.TestCase):
             enable_lora=False,
             enable_eplb=False,
             ep_num_redundant_experts=0,
+            quantization=None,
         )
         self.ps = SimpleNamespace(
             tp_size=8,
@@ -112,29 +118,42 @@ class TestWelmDP8StockDecode(unittest.TestCase):
             enable_pdmux=False,
             disable_padding=False,
             capture_bs=[1, 2, 4, 8],
-            attn_backend=None,
+            attn_backend=SimpleNamespace(_is_swa_layer=lambda attn: attn.swa),
+            device_name="Ascend950DT_9572",
             model_runner=SimpleNamespace(
                 server_args=self.args,
                 ps=self.ps,
                 max_running_requests=8,
                 welm_decode_ll_dispatch_capacity=8,
+                page_size=128,
                 is_draft_worker=False,
+                dtype="bfloat16",
                 spec_algorithm=SimpleNamespace(is_none=lambda: True),
                 model_config=SimpleNamespace(
                     hf_config=SimpleNamespace(
-                        architectures=["WeLMV4MoeForCausalLM"], num_hidden_layers=0
+                        architectures=["WeLMV4MoeForCausalLM"], num_hidden_layers=2
                     )
                 ),
-                model=SimpleNamespace(model=SimpleNamespace(layers=[])),
+                model=SimpleNamespace(
+                    model=SimpleNamespace(
+                        layers=[
+                            SimpleNamespace(
+                                self_attn=SimpleNamespace(
+                                    attn=SimpleNamespace(layer_id=64 + i, swa=bool(i)),
+                                    use_o_norm=False,
+                                )
+                            )
+                            for i in range(2)
+                        ]
+                    )
+                ),
             ),
         )
 
-    def create(self, *, direct_replay=True, router=None, postmoe=None):
+    def create(self, *, direct_replay=True, opt=None):
         env = {"WELM_NPU_USE_FLASH_ATTN": "1"}
-        if router is not None:
-            env["WELM_DP8_ROUTER_FUSION"] = router
-        if postmoe is not None:
-            env["WELM_DP8_POSTMOE_FUSION"] = postmoe
+        if opt is not None:
+            env["WELM_MK_DECODE_OPT"] = opt
         with patch.dict(os.environ, env, clear=True):
             backend = stock_backend(self.flags)(self.runner, direct_replay=direct_replay)
         self.addCleanup(backend._directory.cleanup)
@@ -143,57 +162,155 @@ class TestWelmDP8StockDecode(unittest.TestCase):
     def test_every_dp8_bucket_including_b1_uses_stock(self):
         for mode in ("auto", "low_latency"):
             self.args.deepep_mode = mode
-            backend = self.create()
-            for bucket in self.runner.capture_bs:
-                with self.subTest(mode=mode, bucket=bucket):
-                    self.assertEqual(
-                        backend._decode_capture_options(bucket),
-                        dict(welm_stock_decode_replay=True, welm_decode_batch_size=bucket),
-                    )
-                    self.assertFalse(backend._use_postmoe_fusion(bucket))
-
-    def test_one_switch_controls_router_fusion_for_every_dp8_bucket(self):
-        for mode in ("0", "1"):
-            backend = self.create(router=mode)
-            for bucket in self.runner.capture_bs:
-                with self.subTest(mode=mode, bucket=bucket):
-                    self.assertEqual(
-                        backend._decode_capture_options(bucket).get("welm_fuse_router"),
-                        True if mode == "1" else None,
-                    )
-
-    def test_router_fusion_rejects_non_binary_values_and_non_direct_dp8(self):
-        with self.assertRaisesRegex(ValueError, "must be 0 or 1"):
-            self.create(router="scope")
-        with self.assertRaisesRegex(ValueError, "requires megakernel-native DP8"):
-            self.create(router="1", direct_replay=False)
-        self.args.dp_size = 4
-        with self.assertRaisesRegex(ValueError, "requires megakernel-native DP8"):
-            self.create(router="1")
-
-    def test_postmoe_switch_preserves_b1_and_is_independent_of_router(self):
-        for postmoe in ("0", "1"):
-            for router in ("0", "1"):
-                backend = self.create(router=router, postmoe=postmoe)
+            for opt in (None, "0", "1"):
+                backend = self.create(opt=opt)
+                self.assertEqual(backend._decode_opt, opt != "0")
                 for bucket in self.runner.capture_bs:
-                    with self.subTest(postmoe=postmoe, router=router, bucket=bucket):
-                        opts = backend._decode_capture_options(bucket)
-                        self.assertEqual(
-                            opts.get("welm_fuse_router", False), router == "1"
+                    with self.subTest(mode=mode, bucket=bucket, opt=opt):
+                        expected = dict(
+                            welm_stock_decode_replay=True, welm_decode_batch_size=bucket
                         )
+                        if opt != "0":
+                            expected["welm_fuse_router"] = True
                         self.assertEqual(
-                            backend._use_postmoe_fusion(bucket),
-                            postmoe == "1" and bucket != 1,
+                            backend._decode_capture_options(bucket), expected
                         )
 
-    def test_postmoe_switch_requires_direct_dp8(self):
+    def test_opt_switch_rejects_non_binary_value_on_dp8(self):
         with self.assertRaisesRegex(ValueError, "must be 0 or 1"):
-            self.create(postmoe="unknown")
-        with self.assertRaisesRegex(ValueError, "requires megakernel-native DP8"):
-            self.create(direct_replay=False, postmoe="1")
-        self.args.dp_size = self.args.tp_size = 4
-        with self.assertRaisesRegex(ValueError, "requires megakernel-native DP8"):
-            self.create(postmoe="1")
+            self.create(opt="scope")
+
+    def test_optimized_decode_refuses_other_dtypes_hardware_or_multi_stream(self):
+        for obj, key, invalid in (
+            (self.flags, "SGLANG_NPU_USE_MULTI_STREAM", True),
+            (self.args, "quantization", "fp8"),
+            (self.runner, "device_name", "Ascend910B"),
+            (self.runner.model_runner, "dtype", "float16"),
+        ):
+            with self.subTest(key=key):
+                if isinstance(obj, dict):
+                    ctx = patch.dict(obj, {key: invalid})
+                else:
+                    ctx = patch.object(obj, key, invalid)
+                with ctx, self.assertRaisesRegex(ValueError, "requires Ascend 950"):
+                    self.create()
+
+    def test_block1_selects_only_the_exact_pre_dispatch_intervals(self):
+        ns = stock_backend(self.flags).__init__.__globals__
+        long, short = ns["_BLOCK1_VARIANTS"]
+
+        def op(name):
+            return {"name": f"static_kernel_{name}_a__kernel0"}
+
+        dispatch = op("MoeLowLatencyDispatchV2")
+
+        def layer(block):
+            return [op("MatMulV3"), *map(op, block), dispatch, op("GroupedMatmul")]
+
+        captured = [None, *layer(long), *layer(short), None]
+        ranges = {0: [1, 14], 1: [14, 25]}
+        select = ns["_select_block1_groups"]
+        self.assertEqual(select(captured, ranges, 2), ((2, 12), (15, 23)))
+        with self.assertRaisesRegex(RuntimeError, "complete decoder capture"):
+            select(captured, {0: ranges[0]}, 2)
+        with self.assertRaisesRegex(RuntimeError, "one stock Dispatch"):
+            select([None, dispatch, *captured[2:]], ranges, 2)
+        with self.assertRaisesRegex(RuntimeError, "launch order changed"):
+            select([*captured[:11], None, *captured[12:]], ranges, 2)
+
+    def test_block1_requires_one_exact_pk_and_a_standalone_dispatch(self):
+        ns = stock_backend(self.flags).__init__.__globals__
+        audit = ns["_audit_block1_groups"]
+        for operators in ns["_BLOCK1_VARIANTS"]:
+            names = tuple(f"static_kernel_{name}_a__kernel0" for name in operators)
+            end = len(names) + 2
+            join = SimpleNamespace(task_indices=tuple(range(2, end)), kernel_names=names)
+            dispatch = dict(
+                index=end, name="static_kernel_MoeLowLatencyDispatchV2_a", native=object()
+            )
+            audit(SimpleNamespace(steps=[join, dispatch]), ((2, end),))
+            with self.assertRaisesRegex(RuntimeError, "expected 1 exact PKs, found 0"):
+                audit(SimpleNamespace(steps=[dispatch]), ((2, end),))
+            with self.assertRaisesRegex(RuntimeError, "changed the original Dispatch"):
+                audit(
+                    SimpleNamespace(steps=[join, dict(dispatch, host_call=object())]),
+                    ((2, end),),
+                )
+
+    def test_opt_scope_matches_all_buckets_and_explicitly_disables_b1_postmoe(self):
+        get_router = ROUTER["router_capture_bucket"]
+        get_postmoe = POSTMOE["postmoe_capture_bucket"]
+        self.runner.model_runner.welm_decode_ll_dispatch_capacity = 64
+        self.runner.capture_bs = [1, 2, 3, 16, 32, 64]
+        for opt, direct, expected in (
+            (None, True, None),
+            ("0", True, (None, 0)),
+            ("1", False, (None, None)),
+        ):
+            backend = self.create(opt=opt, direct_replay=direct)
+            for bucket in self.runner.capture_bs:
+                with backend._decode_capture_scope(bucket):
+                    self.assertEqual(
+                        (get_router(), get_postmoe()),
+                        (bucket, bucket) if expected is None else expected,
+                    )
+                self.assertEqual((get_router(), get_postmoe()), (None, None))
+
+    def test_kv_write_audit_requires_unique_bank_slots_and_stock_boundaries(self):
+        backend = self.create()
+        layers = backend._dp8_kv_write_layers()
+        self.assertEqual(layers, {0: (64, "Full"), 1: (65, "SWA")})
+        ns = backend.__init__.__globals__
+        audit = ns["_audit_dp8_kv_write"]
+        ranges, bindings, images, steps = {}, {}, [], []
+        for ordinal, (physical, bank) in layers.items():
+            index = len(steps)
+            slot, key, value, packed_q = (
+                0xB00 + ordinal * 0x40 + 8 * i for i in range(4)
+            )
+            bindings[physical] = dict(
+                bank=bank,
+                pool_layer=ordinal,
+                slot=slot,
+                key=key,
+                value=value,
+                packed_q=packed_q,
+                bytes_per_slot=2048,
+            )
+            payload = b"".join(
+                x.to_bytes(8, "little") for x in (slot, key, value, packed_q)
+            )
+            images.extend([SimpleNamespace(data=payload), None, None, None])
+            steps.append(
+                dict(
+                    index=index,
+                    name=ns["_DP8_KV_WRITE_KERNEL"],
+                    native=(None,),
+                    reason="exact recorded Triton global, workspace-free",
+                )
+            )
+            for n in ("FlashAttn", "MoeLowLatencyDispatchV2", "MoeLowLatencyCombineV2"):
+                steps.append(
+                    dict(index=len(steps), name=f"static_kernel_{n}_a", native=object())
+                )
+            ranges[ordinal] = [index, len(steps)]
+        graph = SimpleNamespace(steps=steps, images=images)
+        self.assertEqual(
+            [row["bank"] for row in audit(graph, ranges, layers, bindings)], ["Full", "SWA"]
+        )
+        with patch.dict(bindings[65], packed_q=0xBFF), self.assertRaisesRegex(
+            RuntimeError, "Unexpected .* KV packet bindings"
+        ):
+            audit(graph, ranges, layers, bindings)
+        with patch.dict(steps[1], host_call=object()), self.assertRaisesRegex(
+            RuntimeError, "changed FlashAttn"
+        ):
+            audit(graph, ranges, layers, bindings)
+        images[4].data += bindings[64]["slot"].to_bytes(8, "little")
+        with patch.dict(bindings[65], slot=bindings[64]["slot"]), self.assertRaisesRegex(
+            RuntimeError, "aliases Full/SWA"
+        ):
+            audit(graph, ranges, layers, bindings)
 
     def test_postmoe_capture_bucket_does_not_change_router_scope(self):
         get_bucket = POSTMOE["postmoe_capture_bucket"]
@@ -227,7 +344,8 @@ class TestWelmDP8StockDecode(unittest.TestCase):
 
     def test_dp4_and_legacy_acl_capture_do_not_opt_into_stock(self):
         self.args.dp_size = self.args.tp_size = 4
-        backend = self.create()
+        backend = self.create(opt="1")
+        self.assertFalse(backend._decode_opt)
         backend._mask_norm_layers = (1, 2)
         self.assertEqual(
             backend._decode_capture_options(1), {"welm_mask_norm_layers": (1, 2)}
@@ -236,7 +354,9 @@ class TestWelmDP8StockDecode(unittest.TestCase):
             backend._decode_capture_options(4), {"welm_decode_batch_size": 4}
         )
         self.args.dp_size = self.args.tp_size = 8
-        self.assertEqual(self.create(direct_replay=False)._decode_capture_options(1), {})
+        native = self.create(direct_replay=False, opt="1")
+        self.assertFalse(native._decode_opt)
+        self.assertEqual(native._decode_capture_options(1), {})
 
     def test_rejects_mismatched_topology_and_transport(self):
         for owner, field, value, message in (
@@ -283,7 +403,7 @@ class TestWelmDP8StockDecode(unittest.TestCase):
 
     def test_bucket_and_deepep_capacity_must_cover_local_requests(self):
         self.runner.capture_bs = [1, 2, 4, 16]
-        with self.assertRaisesRegex(ValueError, "buckets must come"):
+        with self.assertRaisesRegex(ValueError, "got 8, 16, 8"):
             self.create()
         self.runner.capture_bs = [1, 2, 4]
         with self.assertRaisesRegex(ValueError, "got 8, 4, 8"):
@@ -297,6 +417,26 @@ class TestWelmDP8StockDecode(unittest.TestCase):
             self.create()
         self.runner.model_runner.welm_decode_ll_dispatch_capacity = 4
         self.create()
+
+    def test_capture_buckets_are_limited_by_capacity_and_page_not_a_fixed_list(self):
+        self.runner.model_runner.welm_decode_ll_dispatch_capacity = 128
+        for buckets in ([], [False, 8], [0, 8], ["8"]):
+            with self.subTest(buckets=buckets), self.assertRaisesRegex(
+                ValueError, "positive integers"
+            ):
+                self.runner.capture_bs = buckets
+                self.create()
+        for page, buckets in ((64, [1, 3, 16, 31, 63]), (128, [1, 5, 127])):
+            with self.subTest(page=page):
+                self.runner.model_runner.page_size = page
+                self.runner.capture_bs = buckets
+                self.create()
+                self.runner.capture_bs = [1, page]
+                with self.assertRaisesRegex(ValueError, r"max\(capture_bs\) < page_size"):
+                    self.create(opt="0")
+        self.runner.model_runner.max_running_requests = 1
+        self.runner.capture_bs = [1]
+        self.assertTrue(self.create()._decode_opt)
 
     def test_global_selection_keeps_idle_peers_on_active_ranks_bucket(self):
         target_request_bs = load_method(

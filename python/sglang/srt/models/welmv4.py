@@ -3225,24 +3225,36 @@ class Qwen2MoeAttention(nn.Module):
             with device_module.stream(self.alt_stream):
                 gate = self.gate_proj(hidden_states)[0].unsqueeze(-1)
 
-        write_fixed_decode_kv = (
-            fused_qkv is None
-            and envs.SGLANG_WELMV4_MK_DECODE_KV_PROLOGUE.get()
-            and in_target_native_capture()
-            and forward_batch.batch_size == 1
-            and not self.is_nextn
-            and forward_batch.forward_mode.is_decode_or_idle()
-            and not forward_batch.is_extend_in_batch
-            and forward_batch.spec_info is None
-            and forward_batch.welm_prefill_graph is None
-        )
+        write_fixed_decode_kv = False
+        if in_target_native_capture():
+            kv_backend = get_attn_backend()
+            kv_metadata = getattr(kv_backend, "forward_metadata", None)
+            dp8_kv_write = self.attn.layer_id in getattr(
+                kv_metadata, "welm_dp8_kv_write_layers", ()
+            )
+            if dp8_kv_write or (
+                envs.SGLANG_WELMV4_MK_DECODE_KV_PROLOGUE.get()
+                and forward_batch.batch_size == 1
+            ):
+                write_fixed_decode_kv = (
+                    fused_qkv is None
+                    and not self.is_nextn
+                    and forward_batch.forward_mode.is_decode_or_idle()
+                    and not forward_batch.is_extend_in_batch
+                    and forward_batch.spec_info is None
+                    and forward_batch.welm_prefill_graph is None
+                )
+                if dp8_kv_write and (
+                    not write_fixed_decode_kv or forward_batch.batch_size < 1
+                ):
+                    raise RuntimeError("WeLM DP8 KV write requires ordinary fixed Decode")
         if write_fixed_decode_kv:
             # The producer's mirror ranges were published above and the
             # consumer already selected its raw K/V. Do not rotate raw K
             # in place (another mirror alias may still refer to it).
             if self.q_norm is not None or self.k_norm is None or k is None or v is None:
                 raise RuntimeError("Fixed WeLM KV prologue requires raw K/V and K-only RMSNorm")
-            q = get_attn_backend().prepare_welm_fixed_decode_kv(
+            q = kv_backend.prepare_welm_fixed_decode_kv(
                 self.attn,
                 forward_batch,
                 q=q,
@@ -3252,6 +3264,7 @@ class Qwen2MoeAttention(nn.Module):
                 eps=self.k_norm.eps,
                 positions=positions,
                 cos_sin=self.rotary_emb.cos_sin_cache,
+                batched=dp8_kv_write,
             )
         elif fused_qkv is None:
             q_shape = q.shape

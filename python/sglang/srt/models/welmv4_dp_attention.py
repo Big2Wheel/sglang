@@ -1715,10 +1715,15 @@ class WelmDpAttentionExecutor:
             and state.hidden_states.dtype == torch.bfloat16
             and layer.mlp.shared_expert is not None
         )
-        legacy_fuse_postmerge_mask = (
-            postmerge_mask_eligible and state.hidden_states.shape[0] == 1
-        )
         postmoe_bucket = postmoe_capture_bucket()
+        legacy_fuse_postmerge_mask = (
+            postmoe_bucket is None
+            and postmerge_mask_eligible
+            and state.hidden_states.shape[0] == 1
+        )
+        # None leaves the non-DP8 behavior intact; zero explicitly opts out.
+        if postmoe_bucket == 0:
+            postmoe_bucket = None
         if postmoe_bucket is not None and not (
             postmerge_mask_eligible
             and plan.role is WelmRunnerRole.TARGET_DP
@@ -1749,7 +1754,7 @@ class WelmDpAttentionExecutor:
         native_router_sigmoid = (
             router_bucket is not None
             or (
-                # Do not let the DP8 PostMoE switch change the Router path.
+                # Preserve the legacy single-row Router outside stock DP8.
                 envs.SGLANG_WELMV4_MK_DECODE_TOPK_MODE3.get()
                 and legacy_fuse_postmerge_mask
                 and plan.role is WelmRunnerRole.TARGET_DP

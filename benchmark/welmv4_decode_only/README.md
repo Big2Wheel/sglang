@@ -46,22 +46,24 @@ token IDs in `bench.jsonl` to compare numerical outputs across the arms.
 ## Single-node Ascend 950 DP8EP8
 
 `run_dp8.sh` starts a foreground Decode worker with TP8/DP8/EP8, stock
-Ascend DeepEP, one stream, no MTP, and captured rows 1/2/4/8 **per DP rank**.
+Ascend DeepEP, one stream and no MTP. Capture buckets are **per DP rank**;
+the default list is `1 2 4 8`.
 It inherits the eight-device scope assigned by your environment; it does
-not reserve or select cards. The global request cap is 64 and DeepEP's
-per-rank Dispatch cap is 8. Optional DP4-only fusions and the experimental
-fixed AllGather transport are off.
+not reserve or select cards. `WELM_CAPTURE_BS` accepts space-separated positive
+bucket sizes. By default `WELM_MAX_RUNNING_REQUESTS` is eight times the largest
+bucket and `SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK` is the largest
+bucket. The effective per-rank limit is the global request limit divided by
+eight and rounded down. That limit must be positive and not exceed the largest
+bucket, which must fit DeepEP's per-rank capacity and be below the page size
+(128 in this script), leaving a distinct padding slot for each row.
 
-Set `WELM_DP8_ROUTER_FUSION=1` on the `megakernel-native` launch to group
-`MatMulV3`, `MoeGatingTopK`, and `MaskedFill` into one Router segment per
-layer for every supported Decode bucket (B1/B2/B4/B8). The setting is read
-when building the graphs. Leave it unset or set it to `0` to keep the
-original SDK packet policy. Prefill and the native backend are unchanged.
-
-Set `WELM_DP8_POSTMOE_FUSION=1` to combine the routed/shared expert add after
-DeepEP Combine and the invalid-row zeroing into one Triton kernel for B2/B4/B8.
-It is independent of Router fusion and off when unset or `0`. B1 keeps its
-existing fused kernel either way; Prefill and the native backend are unchanged.
+`megakernel-native` enables the DP8 Decode optimizations by default: Router,
+Post-MoE, the ordered shared-expert/Router scope, and fixed-slot KV writes for
+all eligible capture shapes. Set `WELM_MK_DECODE_OPT=0` to disable the bundle
+without switching backends. Prefill, the `native` backend, and non-DP8
+deployments do not use this setting. On Ascend 950, MegaKernel enables hardware
+barriers for eligible non-MIX ordered scopes; set
+`MK_ORDERED_NATIVE_HARDWARE_COHORTS=0` only to diagnose a regression.
 
 Use a compatible stock `deep_ep` package (`DEEPEP_PACKAGE_DIR`, containing
 `vendors/hwcomputing/op_api/lib`) and source the SHMEM install environment.
@@ -75,8 +77,11 @@ The script defaults to fake transfer for isolated Decode testing; for real
 P/D deployment set `WELM_DECODE_TRANSFER_BACKEND` to match the Prefill peer.
 
 ```bash
-WELM_DP8_ROUTER_FUSION=1 WELM_DP8_POSTMOE_FUSION=1 \
-    bash run_dp8.sh megakernel-native > dp8-mk.log 2>&1
+bash run_dp8.sh megakernel-native > dp8-mk.log 2>&1
+# Or capture additional per-rank buckets with capacity for 256 requests:
+WELM_CAPTURE_BS='1 2 4 8 16 32' WELM_MAX_RUNNING_REQUESTS=256 \
+    SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=32 \
+    bash run_dp8.sh megakernel-native
 # After the service is ready, in a separate terminal:
 python3 smoke_dp8.py --serve-log dp8-mk.log | tee dp8-smoke.jsonl
 ```
