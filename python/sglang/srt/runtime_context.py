@@ -489,6 +489,8 @@ class ForwardFlags:
         # Optional per-call LL dispatch capacity. The process-wide DeepEP
         # buffer remains sized for the largest configured capacity.
         "deepep_num_max_dispatch_tokens_override": None,
+        # Common padded bucket during optimized WeLM MK DP8 Decode capture.
+        "welm_mk_dp8_decode_bucket": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, communicator,

@@ -7,7 +7,7 @@ import logging
 import os
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
@@ -37,6 +37,8 @@ def stock_backend(flags):
     namespace = dict(
         NPUCudaGraphBackend=NativeBackendStub,
         contextmanager=contextmanager,
+        get_forward=lambda: SimpleNamespace(scoped=lambda **_opts: nullcontext()),
+        nullcontext=nullcontext,
         envs=SimpleNamespace(
             **{
                 name: SimpleNamespace(get=lambda v=value: v)

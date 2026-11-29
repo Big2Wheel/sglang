@@ -5,7 +5,7 @@ import logging
 import os
 import shutil
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import fields
 from pathlib import Path
 
@@ -20,6 +20,7 @@ from sglang.srt.layers.welmv4_mk_triton import (
     postmoe_capture_scope,
     target_native_capture,
 )
+from sglang.srt.runtime_context import get_forward
 from sglang.srt.utils.nvtx_utils import profile_range
 
 logger = logging.getLogger(__name__)
@@ -488,9 +489,14 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         if not self._stock_dp8_decode:
             yield
             return
-        with router_capture_scope(
-            bucket if self._decode_opt else None
-        ), postmoe_capture_scope(bucket if self._decode_opt else 0):
+        # The same fixed row count is used across the EP group, including idle ranks.
+        with (
+            router_capture_scope(bucket if self._decode_opt else None),
+            postmoe_capture_scope(bucket if self._decode_opt else 0),
+            get_forward().scoped(welm_mk_dp8_decode_bucket=bucket)
+            if self._decode_opt
+            else nullcontext(),
+        ):
             yield
 
     @contextmanager

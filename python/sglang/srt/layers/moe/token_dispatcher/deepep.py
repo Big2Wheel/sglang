@@ -889,6 +889,25 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         )
 
 
+def _can_retain_welm_ll_topk_int32(
+    hidden_states, topk_ids, topk_weights, strategy, *, capture_bucket
+):
+    """Keep INT32 only with the stock Ascend LL SDK's INT32 boundaries."""
+    rows = hidden_states.shape[0]
+    return (
+        envs.SGLANG_WELMV4_MK_DECODE_FAST_PATH.get()
+        and get_bool_env_var("WELM_NPU_USE_MK_TARGET_DECODE")
+        and hidden_states.device.type == "npu"
+        and hidden_states.dtype == torch.bfloat16
+        # Preserve the original B1 behavior, even outside the new DP8 scope.
+        and (rows == 1 or (type(capture_bucket) is int and rows == capture_bucket > 0))
+        and topk_ids.dtype == torch.int32
+        and topk_weights.dtype == torch.float32
+        and type(strategy).__module__ == "deep_ep.strategies.low_latency_strategy"
+        and type(strategy).__name__ == "DefaultLowLatencyCommStrategy"
+    )
+
+
 class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     def __init__(self, return_recv_hook: bool, **kwargs):
         super().__init__(**kwargs)
@@ -902,7 +921,19 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self.quant_config = {}
 
     def _resolve_num_max_dispatch_tokens_per_rank(self, num_tokens: int) -> int:
-        capacity_override = get_forward().deepep_num_max_dispatch_tokens_override
+        flags = get_forward()
+        capacity_override = flags.deepep_num_max_dispatch_tokens_override
+        bucket = flags.welm_mk_dp8_decode_bucket
+        # A legacy explicit override (e.g. mirror Prefill) takes precedence.
+        if capacity_override is None and bucket is not None:
+            if type(bucket) is not int or bucket < 1 or bucket != num_tokens:
+                raise ValueError(
+                    f"WeLM DP8 DeepEP capture bucket {bucket!r} does not match "
+                    f"the {num_tokens} padded local rows"
+                )
+            capacity_override = min(
+                self.num_max_dispatch_tokens_per_rank_capacity, max(bucket, 8)
+            )
         call_capacity = (
             capacity_override
             if capacity_override is not None
@@ -938,24 +969,23 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         buffer = self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
-        # The Ascend default strategy casts these same IDs to INT32 at
-        # BOTH SDK boundaries. Keep the input representation for this
-        # fixed BF16, single-row LOW_LATENCY path. Leave other strategies alone.
-        strategy = getattr(buffer, "low_latency_strategy", None)
-        retain_int32 = (
-            envs.SGLANG_WELMV4_MK_DECODE_FAST_PATH.get()
-            and get_bool_env_var("WELM_NPU_USE_MK_TARGET_DECODE")
-            and hidden_states.device.type == "npu"
-            and hidden_states.dtype == torch.bfloat16
-            and hidden_states.shape[0] == 1
-            and topk_ids.dtype == torch.int32
-            and topk_weights.dtype == torch.float32
-            and type(strategy).__module__ == "deep_ep.strategies.low_latency_strategy"
-            and type(strategy).__name__ == "DefaultLowLatencyCommStrategy"
+        # The stock Ascend strategy converts these IDs to INT32 at both SDK
+        # boundaries. Preserve the original buffer and skip the round trip.
+        retain_int32 = _can_retain_welm_ll_topk_int32(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            getattr(buffer, "low_latency_strategy", None),
+            capture_bucket=get_forward().welm_mk_dp8_decode_bucket,
         )
         transport = active_welm_ep_allgather()
         if transport is not None:
-            if not retain_int32 or _use_zbal or self.handle is not None:
+            if (
+                hidden_states.shape[0] != 1
+                or not retain_int32
+                or _use_zbal
+                or self.handle is not None
+            ):
                 raise RuntimeError("WeLM AllGather requires the fixed Ascend BF16 LL path")
             expected_m = (
                 hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
