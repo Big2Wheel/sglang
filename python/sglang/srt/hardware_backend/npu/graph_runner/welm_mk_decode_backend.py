@@ -47,6 +47,9 @@ _DUAL_ROUTER_VARIANTS = (
 _BLOCK1_MASKED_NORM = "mmq_style_norm_after_attn_masked_kernel"
 _DISPATCH = "MoeLowLatencyDispatchV2"
 _COMBINE = "MoeLowLatencyCombineV2"
+_POSTMOE_INPUT_RMS_NORM = "_welm_postmoe_input_rms_norm_kernel_npu"
+_POSTMOE_FINAL_MERGES = ("_welm_postmoe_add_mask", "_welm_postmoe_add_mask_rows")
+_DUAL_POSTMOE_LAYOUT = (1025, 57)
 _FLASH = "FlashAttn"
 _DP8_KV_WRITE_KERNEL = "_welmv4_batched_decode_kv_prologue_kernel"
 _DP8_KV_REPLACED_OPERATORS = (
@@ -182,7 +185,12 @@ def _audit_shared_expert_dual(graph, groups, layers, bucket):
         for i, step in enumerate(steps)
         if isinstance(step, dict) and "stream_event" in step
     ]
-    if len(groups) != layers or len(events) != 4 * layers or graph.host_boundary_count:
+    if (
+        layers != 48
+        or len(groups) != layers
+        or len(events) != 4 * layers
+        or graph.host_boundary_count
+    ):
         raise RuntimeError(
             "WeLM MK dual requires one fork/join per layer and zero Torch boundaries"
         )
@@ -201,6 +209,7 @@ def _audit_shared_expert_dual(graph, groups, layers, bucket):
 
     known_aux = set()
     widths = []
+    postmoe_steps = []
     for layer, (begin, end) in enumerate(groups):
         fork, fork_wait, join, join_wait = events[layer * 4 : (layer + 1) * 4]
         start, finish = fork[0], join[0]
@@ -257,22 +266,49 @@ def _audit_shared_expert_dual(graph, groups, layers, bucket):
             raise RuntimeError(
                 f"WeLM MK dual main routed-expert chain changed in layer {layer}: {middle_ops}"
             )
-        merge = records(steps[finish + 2])
-        expected_merge = (
-            "_welm_postmoe_add_mask" if bucket == 1 else "_welm_postmoe_add_mask_rows"
+        postmoe = steps[finish + 2]
+        expected_postmoe = (
+            _POSTMOE_FINAL_MERGES[bucket > 1]
+            if layer == layers - 1
+            else _POSTMOE_INPUT_RMS_NORM
         )
-        if len(merge) != 1 or merge[0][1] != expected_merge or stream_ids[merge[0][0]] != 0:
+        task_index = postmoe.get("index") if isinstance(postmoe, dict) else None
+        if (
+            type(task_index) is not int
+            or not 0 <= task_index < len(stream_ids)
+            or "native" not in postmoe
+            or postmoe.get("name") != expected_postmoe
+            or graph.tasks[task_index]["name"] != expected_postmoe
+            or stream_ids[task_index] != 0
+        ):
             raise RuntimeError(
-                f"WeLM MK dual join is not immediately before PostMoE in layer {layer}"
+                f"WeLM MK dual join is not immediately before {expected_postmoe} in layer {layer}"
             )
+        postmoe_steps.append(finish + 2)
     if known_aux != {i for i, s in enumerate(stream_ids) if s == 1}:
         raise RuntimeError("WeLM MK dual observed auxiliary work outside shared expert")
+    postmoe_names = {_POSTMOE_INPUT_RMS_NORM, *_POSTMOE_FINAL_MERGES}
+    if postmoe_steps != [
+        index
+        for index, step in enumerate(steps)
+        if not postmoe_names.isdisjoint(
+            (step.get("name"),) if isinstance(step, dict) else step.kernel_names
+        )
+    ]:
+        raise RuntimeError("WeLM MK dual observed an unexpected PostMoE launch")
+    if (len(steps), graph.scope_count) != _DUAL_POSTMOE_LAYOUT:
+        raise RuntimeError(
+            "WeLM MK dual PostMoE layout changed: "
+            f"steps={len(steps)}, scopes={graph.scope_count}"
+        )
     return {
         "forks": layers,
         "joins": layers,
         "aux_sdk_kernels": len(known_aux),
         "attention_aux_launches": 0,
         "router_widths": widths,
+        "postmoe_norm_fused_kernels": len(postmoe_steps) - 1,
+        "postmoe_final_merge_kernels": 1,
         "steps": len(steps),
         "scopes": graph.scope_count,
         "overlap_bytes": 0,
@@ -847,6 +883,10 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                 if capture is not None:
                     ranges[layer_id].append(capture.launches.checkpoint())
 
+            # Permit the deferred PostMoE handoff only with hooks that do not
+            # read the layer activations passed through this boundary.
+            enter._welm_mk_launch_count_only = True
+            leave._welm_mk_launch_count_only = True
             hooks.append(layer.register_forward_pre_hook(enter))
             hooks.append(layer.register_forward_hook(leave))
         try:

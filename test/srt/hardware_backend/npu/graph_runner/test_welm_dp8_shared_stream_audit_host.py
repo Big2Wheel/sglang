@@ -33,6 +33,7 @@ class TestSharedExpertAudit(unittest.TestCase):
         for layer in range(count):
             begin = len(tasks)
             if layer:
+                steps.append(task(self.ns["_POSTMOE_INPUT_RMS_NORM"], stock=False))
                 steps.append(task(self.ns["_BLOCK1_MASKED_NORM"], stock=False))
             router = [task(op) for op in self.ns["_DUAL_ROUTER_VARIANTS"][bool(layer)]]
             steps.append(
@@ -53,13 +54,13 @@ class TestSharedExpertAudit(unittest.TestCase):
                 )
             )
             sync((1, "record", layer * 2 + 1), (0, "wait", layer * 2 + 1))
-            steps.append(
-                task(
-                    "_welm_postmoe_add_mask" if bucket == 1 else "_welm_postmoe_add_mask_rows",
-                    stock=False,
+            if layer == count - 1:
+                steps.append(
+                    task(self.ns["_POSTMOE_FINAL_MERGES"][bucket > 1], stock=False)
                 )
-            )
             ranges[layer] = (begin, len(tasks))
+        # Unrelated replay steps are not part of the expert audit chain.
+        steps.extend(task("Unrelated") for _ in range(1025 - len(steps)))
         return (
             SimpleNamespace(
                 steps=steps,
@@ -67,7 +68,7 @@ class TestSharedExpertAudit(unittest.TestCase):
                 streams=streams,
                 audit_dual_stream=Mock(return_value={"stream_ids": streams}),
                 host_boundary_count=0,
-                scope_count=count,
+                scope_count=57,
                 retained_memory={"trace_created_bytes": 2048},
             ),
             ranges,
@@ -102,6 +103,9 @@ class TestSharedExpertAudit(unittest.TestCase):
                 self.assertEqual(audit["aux_sdk_kernels"], 144)
                 self.assertEqual(audit["attention_aux_launches"], 0)
                 self.assertEqual(audit["overlap_bytes"], 0)
+                self.assertEqual((audit["steps"], audit["scopes"]), (1025, 57))
+                self.assertEqual(audit["postmoe_norm_fused_kernels"], 47)
+                self.assertEqual(audit["postmoe_final_merge_kernels"], 1)
 
     def test_rejects_aux_fusion_and_third_party_work(self):
         groups = self._select()
@@ -113,7 +117,7 @@ class TestSharedExpertAudit(unittest.TestCase):
             self._audit(groups)
         self.graph.steps[3] = step
         # Attention or post-MoE on aux is never inferred to be shared work.
-        self.graph.streams[self.ranges[0][1]] = 1
+        self.graph.streams[self.ranges[0][1] + 1] = 1
         with self.assertRaisesRegex(RuntimeError, "auxiliary work outside shared expert"):
             self._audit(groups)
 
@@ -134,6 +138,28 @@ class TestSharedExpertAudit(unittest.TestCase):
         self.graph.audit_dual_stream.side_effect = RuntimeError("dual address collision")
         with self.assertRaisesRegex(RuntimeError, "address collision"):
             self._audit()
+
+    def test_rejects_wrong_join_consumer_or_extra_postmoe_launch(self):
+        groups = self._select()
+        first_norm = self.ranges[1][0]
+        self.graph.streams[first_norm] = 1
+        with self.assertRaisesRegex(RuntimeError, "join is not immediately before"):
+            self._audit(groups)
+        self.graph.streams[first_norm] = 0
+        self.graph.steps[13], self.graph.steps[14] = (
+            self.graph.steps[14], self.graph.steps[13]
+        )
+        with self.assertRaisesRegex(RuntimeError, "join is not immediately before"):
+            self._audit(groups)
+        self.graph.steps[13], self.graph.steps[14] = (
+            self.graph.steps[14], self.graph.steps[13]
+        )
+        self.graph.steps[-1]["name"] = self.ns["_POSTMOE_INPUT_RMS_NORM"]
+        with self.assertRaisesRegex(RuntimeError, "unexpected PostMoE launch"):
+            self._audit(groups)
+        self.graph.steps.pop()
+        with self.assertRaisesRegex(RuntimeError, "layout changed"):
+            self._audit(groups)
 
 
 class TestSharedExpertReplayStream(unittest.TestCase):

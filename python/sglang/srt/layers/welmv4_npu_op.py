@@ -342,6 +342,122 @@ def welmv4_fused_rms_norm_false_false_npu(
     return output, out_residual
 
 
+@triton.jit(do_not_specialize=["rows"])
+def _welm_postmoe_input_rms_norm_kernel_npu(
+    expert_ptr,
+    shared_ptr,
+    invalid_ptr,
+    residual_ptr,
+    gamma_ptr,
+    out_ptr,
+    out_residual_ptr,
+    rows,
+    cols: tl.constexpr,
+    eps,
+    RESIDUAL_AFTER_NORM: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    program = tl.program_id(0)
+    programs = tl.num_programs(0)
+    blocks = tl.cdiv(rows, BLOCK_ROWS)
+    cols_off = tl.arange(0, cols)
+    gamma = tl.load(gamma_ptr + cols_off)
+
+    for block in tl.range(
+        program * blocks // programs, (program + 1) * blocks // programs, num_stages=2
+    ):
+        if BLOCK_ROWS == 1:
+            offsets = block.to(tl.int64) * cols + cols_off
+            live = block < rows
+            invalid = tl.load(invalid_ptr + block, mask=live, other=0)
+        else:
+            row_ids = block * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)
+            offsets = row_ids[:, None].to(tl.int64) * cols + cols_off[None, :]
+            live = row_ids[:, None] < rows
+            invalid = tl.load(invalid_ptr + row_ids, mask=row_ids < rows, other=0)
+            invalid = invalid[:, None]
+
+        expert = tl.load(expert_ptr + offsets, mask=live, other=0.0).to(tl.float32)
+        shared = tl.load(shared_ptr + offsets, mask=live, other=0.0).to(tl.float32)
+        residual = tl.load(residual_ptr + offsets, mask=live, other=0.0)
+        # Preserve the original BF16 store/load boundary after the masked
+        # FP32 add. A select also zeros invalid rows containing NaN/Inf.
+        merged = tl.where(invalid, 0.0, expert + shared).to(tl.bfloat16)
+        h = merged.to(tl.float32) + residual
+
+        if BLOCK_ROWS == 1:
+            out = _welmv4_fused_rms_norm_compute_npu(h, gamma, cols, eps)
+        else:
+            out = _welmv4_fused_rms_norm_compute_2d_npu(h, gamma, cols, eps)
+
+        tl.store(out_ptr + offsets, out.to(tl.bfloat16), mask=live)
+        if RESIDUAL_AFTER_NORM:
+            tl.store(out_residual_ptr + offsets, out, mask=live)
+        else:
+            tl.store(out_residual_ptr + offsets, h, mask=live)
+
+
+def fused_postmoe_input_rms_norm_npu(
+    expert: torch.Tensor,
+    shared: torch.Tensor,
+    invalid: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    residual_after_layernorm: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Consume one stock WeLMV4 Decode tail in the next layer's input norm."""
+    if (
+        expert.ndim != 2
+        or expert.shape[0] < 1
+        or expert.shape[1] != _WELMV4_RMS_NORM_HIDDEN_SIZE
+        or expert.device.type != "npu"
+        or expert.dtype != torch.bfloat16
+        or shared.shape != expert.shape
+        or shared.dtype != expert.dtype
+        or invalid.shape != expert.shape[:1]
+        or invalid.dtype != torch.bool
+        or residual.shape != expert.shape
+        or residual.dtype != torch.float32
+        or weight.shape != expert.shape[1:]
+        or weight.dtype != expert.dtype
+        or not all(
+            t.device == expert.device and t.is_contiguous()
+            for t in (expert, shared, invalid, residual, weight)
+        )
+    ):
+        raise ValueError(
+            "Fused WeLM Post-MoE/InputRMSNorm requires contiguous BF16/FP32 NPU rows"
+        )
+
+    rows, cols = expert.shape
+    if rows < _WELMV4_RMS_NORM_TWO_ROW_MIN:
+        block_rows = 1
+    elif rows < _WELMV4_RMS_NORM_FOUR_ROW_MIN:
+        block_rows = _WELMV4_RMS_NORM_TWO_ROWS
+    else:
+        block_rows = _WELMV4_RMS_NORM_FOUR_ROWS
+    grid = _welmv4_1d_grid(triton.cdiv(rows, block_rows), expert.device)
+    output = torch.empty_like(expert)
+    out_residual = torch.empty_like(residual)
+    _welm_postmoe_input_rms_norm_kernel_npu[grid](
+        expert,
+        shared,
+        invalid,
+        residual,
+        weight,
+        output,
+        out_residual,
+        rows,
+        cols,
+        eps,
+        residual_after_layernorm,
+        block_rows,
+    )
+    return output, out_residual
+
+
 @triton.autotune(
     configs=[
         triton.Config(

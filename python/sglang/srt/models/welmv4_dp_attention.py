@@ -504,6 +504,37 @@ class WelmDpLayerState:
     ll_moe_input_masked: bool = False
 
 
+class WelmPostMoEHandoff:
+    """One forward's adjacent layer handoff, never persisted in a model or batch."""
+
+    def __init__(self, bucket: int):
+        self.bucket = bucket
+        self._pending: Optional[
+            tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]
+        ] = None
+
+    def publish(self, layer_id, expert, shared, invalid):
+        self.assert_clear()
+        if shared is None:
+            raise RuntimeError("Deferred WeLM PostMoE requires a shared expert output")
+        self._pending = (layer_id + 1, expert, shared, invalid)
+
+    def consume(self, layer_id, hidden_states):
+        if self._pending is None:
+            if layer_id != 0:
+                raise RuntimeError("Missing deferred WeLM PostMoE at layer input")
+            return None
+        target, expert, shared, invalid = self._pending
+        if target != layer_id or expert is not hidden_states:
+            raise RuntimeError("Deferred WeLM PostMoE reached the wrong layer input")
+        self._pending = None
+        return shared, invalid
+
+    def assert_clear(self):
+        if self._pending is not None:
+            raise RuntimeError("Unconsumed deferred WeLM PostMoE")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DraftSharedModulePlan:
     embed_tokens: Any
@@ -856,6 +887,7 @@ class WelmDpAttentionExecutor:
         hidden_states: torch.Tensor,
         forward_batch: "ForwardBatch",
         residual: Optional[torch.Tensor],
+        postmoe_handoff: Optional[WelmPostMoEHandoff] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         plan = self.runner_plan
         if not plan.finalized:
@@ -928,6 +960,20 @@ class WelmDpAttentionExecutor:
             and layer.layer_id > plan.first_mirror_consumer
             and forward_batch.forward_mode.is_extend_without_speculative()
         )
+        postmoe_inputs = None
+        if postmoe_handoff is not None:
+            if (
+                mirror_transition
+                or later_mirror_prefill
+                or active_view.local_real_rows <= 0
+                or not self._postmoe_input_matches(
+                    postmoe_handoff, plan, batch_plan, forward_batch, hidden_states
+                )
+            ):
+                raise RuntimeError("Unexpected path for deferred WeLM PostMoE")
+            postmoe_inputs = postmoe_handoff.consume(
+                layer.physical_layer_id, hidden_states
+            )
         mirror_row_indices = None
         if active_view.local_real_rows > 0:
             if later_mirror_prefill:
@@ -952,6 +998,7 @@ class WelmDpAttentionExecutor:
                 residual=residual,
                 input_is_scattered=input_is_scattered,
                 defer_hidden_all_gather=defer_hidden_all_gather,
+                postmoe_inputs=postmoe_inputs,
             )
             state = WelmDpLayerState(
                 hidden_states=hidden_states,
@@ -1067,6 +1114,7 @@ class WelmDpAttentionExecutor:
             forward_batch=forward_batch,
             batch_plan=batch_plan,
             active_view=active_view,
+            postmoe_handoff=postmoe_handoff,
         )
         if (
             layer.is_final_layer
@@ -1171,14 +1219,35 @@ class WelmDpAttentionExecutor:
                 f"WeLMv4 DP residual must remain FP32, got {residual.dtype}"
             )
 
+    @staticmethod
+    def _postmoe_input_matches(handoff, plan, batch_plan, forward_batch, hidden):
+        return (
+            in_target_native_capture()
+            and postmoe_capture_bucket() == handoff.bucket
+            and plan.role is WelmRunnerRole.TARGET_DP
+            and plan.decode_rs_ag_enabled
+            and plan.attn_tp_size == plan.moe_tp_size == 1
+            and plan.outer_target_dp_size == plan.moe_ep_size == 8
+            and batch_plan.moe_transport
+            is WelmMoeTransport.DEEPEP_LOW_LATENCY_SCATTERED
+            and forward_batch.forward_mode.is_decode_or_idle()
+            and forward_batch.spec_info is None
+            and not forward_batch.is_extend_in_batch
+            and hidden.device.type == "npu"
+            and hidden.dtype == torch.bfloat16
+            and hidden.dim() == 2
+            and hidden.shape[0] == handoff.bucket
+        )
+
     def _normalize_input(
         self,
         *,
         layer: Any,
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
+        postmoe_inputs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if hidden_states.shape[0] == 0:
+        if postmoe_inputs is None and hidden_states.shape[0] == 0:
             if residual is not None and residual.dtype != torch.float32:
                 raise RuntimeError(
                     f"WeLMv4 DP residual must remain FP32, got {residual.dtype}"
@@ -1192,6 +1261,19 @@ class WelmDpAttentionExecutor:
         residual_after_layernorm = (
             layer.ppln and layer.layer_id not in layer.prenorm_layer_idx
         )
+        if postmoe_inputs is not None:
+            from sglang.srt.layers.welmv4_npu_op import fused_postmoe_input_rms_norm_npu
+
+            shared, invalid = postmoe_inputs
+            return fused_postmoe_input_rms_norm_npu(
+                hidden_states,
+                shared,
+                invalid,
+                residual,
+                layer.input_layernorm.weight,
+                layer.input_layernorm.eps,
+                residual_after_layernorm=residual_after_layernorm,
+            )
         if residual_after_layernorm:
             hidden_states, _, residual = layer.input_layernorm(
                 hidden_states,
@@ -1223,9 +1305,13 @@ class WelmDpAttentionExecutor:
         residual: Optional[torch.Tensor],
         input_is_scattered: bool,
         defer_hidden_all_gather: bool,
+        postmoe_inputs: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_states, residual = self._normalize_input(
-            layer=layer, hidden_states=hidden_states, residual=residual
+            layer=layer,
+            hidden_states=hidden_states,
+            residual=residual,
+            postmoe_inputs=postmoe_inputs,
         )
         if input_is_scattered and not defer_hidden_all_gather:
             hidden_states = welm_attn_all_gather_rows(
@@ -1510,6 +1596,7 @@ class WelmDpAttentionExecutor:
         forward_batch: "ForwardBatch",
         batch_plan: WelmBatchExecutionPlan,
         active_view: "WelmDpRowView",
+        postmoe_handoff: Optional[WelmPostMoEHandoff] = None,
     ) -> WelmDpLayerState:
         from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
@@ -1524,6 +1611,7 @@ class WelmDpAttentionExecutor:
                 state=state,
                 forward_batch=forward_batch,
                 active_view=active_view,
+                postmoe_handoff=postmoe_handoff,
             )
 
         if transport is WelmMoeTransport.DEEPEP_NORMAL_AG_SCATTERED:
@@ -1715,6 +1803,7 @@ class WelmDpAttentionExecutor:
         state: WelmDpLayerState,
         forward_batch: "ForwardBatch",
         active_view: "WelmDpRowView",
+        postmoe_handoff: Optional[WelmPostMoEHandoff] = None,
     ) -> WelmDpLayerState:
         """Dispatch unique rows through existing LL, preserving prefill policy."""
         plan = self.runner_plan
@@ -1763,6 +1852,7 @@ class WelmDpAttentionExecutor:
                 "WeLM DP8 PostMoE fusion requires the captured local Decode bucket"
             )
         fuse_postmerge_mask = legacy_fuse_postmerge_mask or postmoe_bucket is not None
+        defer_postmoe = postmoe_handoff is not None and not layer.is_final_layer
 
         # AUTO already resolves this group-wide non-extend round to LL.
         # Retain legal, distinct TopK IDs for dummy rows and zero only their
@@ -1804,14 +1894,15 @@ class WelmDpAttentionExecutor:
             None,
             forward_batch,
             False,
-            return_components=False,
+            return_components=defer_postmoe,
+            skip_component_output=defer_postmoe,
             use_welm_local_ep_moe=False,
             use_welm_decode_like_stream_policy=True,
             valid_row_mask=valid_mask,
             invalid_row_mask=invalid_mask,
             invalid_topk_id=None,
-            allow_inplace_expert_shared_merge=True,
-            fuse_postmerge_mask=fuse_postmerge_mask,
+            allow_inplace_expert_shared_merge=not defer_postmoe,
+            fuse_postmerge_mask=fuse_postmerge_mask and not defer_postmoe,
             native_router_sigmoid=native_router_sigmoid,
             batched_postmerge_mask=postmoe_bucket is not None,
             **(
@@ -1820,9 +1911,18 @@ class WelmDpAttentionExecutor:
                 else {}
             ),
         )
-        state.hidden_states = self._store_final_components(layer, mlp_output)
-        if not fuse_postmerge_mask:
-            state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
+        if defer_postmoe:
+            # The dual-stream MLP has joined after Combine; carry the
+            # components to the immediately following main-stream norm.
+            _, expert, shared = mlp_output
+            postmoe_handoff.publish(
+                layer.physical_layer_id, expert, shared, invalid_mask
+            )
+            state.hidden_states = expert
+        else:
+            state.hidden_states = self._store_final_components(layer, mlp_output)
+            if not fuse_postmerge_mask:
+                state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
 
         if layer.is_final_layer:
             # Restore this DP shard for logits and physical NextN MTP. Keep

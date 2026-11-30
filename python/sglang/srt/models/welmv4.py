@@ -74,7 +74,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.layers.welmv4_mk_triton import in_target_native_capture
+from sglang.srt.layers.welmv4_mk_triton import (
+    in_target_native_capture,
+    postmoe_capture_bucket,
+)
 from sglang.srt.layers.welmv4_op import (
     WelmV4FusedRMSNorm,
     WelmV4InplaceRotaryEmbedding,
@@ -93,6 +96,7 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.welmv4_dp_attention import (
     WelmDpAttentionExecutor,
+    WelmPostMoEHandoff,
     WelmRunnerParallelPlan,
     WelmRunnerRole,
     get_welm_runner_build_plan_for_init,
@@ -1172,9 +1176,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 or use_welm_local_ep_moe
                 or use_welm_prefill_megamoe
                 or use_reduce_scatter
-                or return_components
                 or not batched_postmerge_mask
-                or not fuse_postmerge_mask
+                or (
+                    (return_components, skip_component_output, fuse_postmerge_mask)
+                    not in ((False, False, True), (True, True, False))
+                )
                 or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
             ):
                 raise RuntimeError("WeLM MK shared-expert stream requires fixed DeepEP Decode")
@@ -1490,8 +1496,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         else:
             experts_output = self.experts(hidden_states, topk_output)
         if mk_shared_expert_stream is not None:
-            # DeepEP Combine has been enqueued; the following PostMoE consumes
-            # both results on main. MK retains the aux allocation until reset.
+            # DeepEP Combine is already enqueued on main. Either this layer
+            # merges here or the next layer consumes the result before its
+            # fork. MK's transfer guard pins the borrowed aux allocation.
             join_aux_stream()
         if return_components and skip_component_output:
             if enable_npu_shared_alt_stream:
@@ -4013,8 +4020,12 @@ class Qwen2MoeDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
+        *,
+        postmoe_handoff: Optional[WelmPostMoEHandoff] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self._welm_dp_executor is None:
+            if postmoe_handoff is not None:
+                raise RuntimeError("Deferred WeLM PostMoE requires the DP executor")
             return self._forward_non_dp(
                 positions, hidden_states, forward_batch, residual
             )
@@ -4024,6 +4035,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
             hidden_states=hidden_states,
             forward_batch=forward_batch,
             residual=residual,
+            postmoe_handoff=postmoe_handoff,
         )
 
     def prepare_graph_mirror_input(self, hidden_states, residual, batch, indices):
@@ -5133,6 +5145,56 @@ class Qwen2MoeModel(nn.Module):
         aux_hidden_states = [restore_tensor(hidden) for hidden in aux_hidden_states]
         return hidden_states, aux_hidden_states
 
+    def _new_postmoe_handoff(self, forward_batch: ForwardBatch):
+        if not in_target_native_capture():
+            return None
+        bucket = postmoe_capture_bucket()
+        if bucket is None or bucket == 0:  # legacy MK and OPT=0
+            return None
+        if (
+            type(bucket) is not int
+            or bucket <= 0
+            or get_forward().welm_mk_dp8_decode_bucket != bucket
+            or not forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.spec_info is not None
+            or forward_batch.is_extend_in_batch
+            or forward_batch.can_run_tbo
+            or forward_batch.welm_prefill_graph is not None
+            or self.layers_to_capture
+            or self.start_layer != 0
+            or self.end_layer != len(self.layers)
+            or not (self.pp_group.is_first_rank and self.pp_group.is_last_rank)
+        ):
+            raise RuntimeError(
+                "Deferred WeLM PostMoE requires the plain Decode layer loop"
+            )
+        # Recorder hooks count launches only; an activation hook could read
+        # the unmerged tensor in the layer output or next layer input.
+        module_hooks = torch.nn.modules.module
+        if module_hooks._global_forward_pre_hooks or module_hooks._global_forward_hooks:
+            raise RuntimeError(
+                "Deferred WeLM PostMoE does not support global forward hooks"
+            )
+        for layer in self.layers:
+            for module in (
+                layer,
+                layer.mlp,
+                layer.input_layernorm,
+                layer.input_layernorm.norm,
+            ):
+                hooks = (
+                    *module._forward_pre_hooks.values(),
+                    *module._forward_hooks.values(),
+                )
+                if any(
+                    not getattr(hook, "_welm_mk_launch_count_only", False)
+                    for hook in hooks
+                ):
+                    raise RuntimeError(
+                        "Deferred WeLM PostMoE does not support activation hooks"
+                    )
+        return WelmPostMoEHandoff(bucket)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -5141,6 +5203,7 @@ class Qwen2MoeModel(nn.Module):
         input_embeds: torch.Tensor = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        postmoe_handoff = self._new_postmoe_handoff(forward_batch)
         # Construct immutable request-segment metadata once per eager forward.
         # EXTEND/MIXED positions are independently contiguous per request;
         # speculative modes are deliberately excluded.  DP-attention may have
@@ -5267,9 +5330,20 @@ class Qwen2MoeModel(nn.Module):
                     aux_hidden_states.append(aux_hidden)
                 with get_global_expert_distribution_recorder().with_current_layer(i):
                     layer = self.layers[i]
-                    hidden_states, residual = layer(
-                        positions, hidden_states, forward_batch, residual
-                    )
+                    if postmoe_handoff is None:
+                        hidden_states, residual = layer(
+                            positions, hidden_states, forward_batch, residual
+                        )
+                    else:
+                        hidden_states, residual = layer(
+                            positions,
+                            hidden_states,
+                            forward_batch,
+                            residual,
+                            postmoe_handoff=postmoe_handoff,
+                        )
+        if postmoe_handoff is not None:
+            postmoe_handoff.assert_clear()
         if not self.pp_group.is_last_rank:
             return PPProxyTensors(
                 {

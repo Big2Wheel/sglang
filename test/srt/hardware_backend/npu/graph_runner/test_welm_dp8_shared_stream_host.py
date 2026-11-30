@@ -8,6 +8,7 @@ from typing import Optional
 from unittest.mock import Mock, patch
 
 from test_welm_dp8_topk_capacity_host import load
+from test_welm_postmoe_handoff_host import handoff_class
 
 
 class Tensor:
@@ -128,6 +129,7 @@ class SharedExpertStreamTests(unittest.TestCase):
                 shared_expert=self.moe.shared_expert,
             ),
             is_final_layer=False,
+            physical_layer_id=0,
         )
         self.capture = True
         self.bucket = 4
@@ -137,6 +139,8 @@ class SharedExpertStreamTests(unittest.TestCase):
             WelmDpLayerState=object, Any=object, WelmDpLayout=SimpleNamespace(
                 EP_SCATTERED="scattered",
             ),
+            WelmPostMoEHandoff=handoff_class(),
+            Optional=Optional,
             WelmRunnerRole=SimpleNamespace(TARGET_DP="target"),
             get_forward=lambda: self.flags,
             welm_dp_attn_scattered_valid_mask=lambda *a, **k: object(),
@@ -148,8 +152,9 @@ class SharedExpertStreamTests(unittest.TestCase):
             get_bool_env_var=lambda _: True, envs=envs,
         )["_run_decode_low_latency_moe"]
 
-    def run_layer(self, already_masked=False):
-        self.log.clear()
+    def run_layer(self, already_masked=False, *, handoff=None, new_forward=True):
+        if new_forward:
+            self.log.clear()
         with patch.dict(sys.modules, self.modules):
             return self.run_dp(
                 SimpleNamespace(runner_plan=self.plan, _store_final_components=lambda _, t: t),
@@ -158,6 +163,7 @@ class SharedExpertStreamTests(unittest.TestCase):
                     hidden_layout="scattered", hidden_states=self.hidden,
                     residual=self.residual, ll_moe_input_masked=already_masked,
                 ),
+                postmoe_handoff=handoff,
             )
 
     def test_order_and_zero_copy_with_both_mask_variants(self):
@@ -174,6 +180,56 @@ class SharedExpertStreamTests(unittest.TestCase):
                     ("main", "dispatch_experts_combine"), ("main", "join"),
                     ("main", "postmoe"),
                 ])
+
+    def test_handoff_is_published_after_join_and_normalized_before_next_fork(self):
+        handoff = handoff_class()(4)
+        publish = handoff.publish
+
+        def publish_after_join(*args):
+            self.assertEqual(self.log[-1], ("main", "join"))
+            self.log.append((self.current, "publish"))
+            publish(*args)
+
+        handoff.publish = publish_after_join
+        result = self.run_layer(already_masked=True, handoff=handoff)
+        self.assertIs(result.hidden_states, self.expert)
+        self.assertNotIn(("main", "postmoe"), self.log)
+        pending = handoff.consume(1, result.hidden_states)
+        self.assertEqual(pending, (self.shared, self.mask))
+        self.layer.layer_id = self.layer.physical_layer_id = 1
+        self.layer.ppln = False
+        self.layer.input_layernorm = SimpleNamespace(weight=object(), eps=1e-6)
+
+        def fused(expert, shared, mask, residual, *_args, **_kwargs):
+            self.assertIs(expert, self.expert)
+            self.assertIs(shared, self.shared)
+            self.assertIs(mask, self.mask)
+            self.assertIs(residual, self.residual)
+            self.log.append((self.current, "next_norm"))
+            return self.hidden, self.residual
+
+        normalize = load(
+            "models/welmv4_dp_attention.py",
+            set(),
+            owner=("WelmDpAttentionExecutor", {"_normalize_input"}),
+            Any=object, Optional=Optional, torch=SimpleNamespace(Tensor=Tensor, float32="fp32"),
+        )["_normalize_input"]
+        with patch.dict(sys.modules, {
+            "sglang.srt.layers.welmv4_npu_op": SimpleNamespace(fused_postmoe_input_rms_norm_npu=fused)
+        }):
+            hidden, residual = normalize(
+                None, layer=self.layer, hidden_states=result.hidden_states,
+                residual=result.residual, postmoe_inputs=pending,
+            )
+        self.assertEqual((hidden, residual), (self.hidden, self.residual))
+        self.run_layer(already_masked=True, handoff=handoff, new_forward=False)
+        self.assertLess(self.log.index(("main", "join")), self.log.index(("main", "next_norm")))
+        self.assertLess(
+            self.log.index(("main", "next_norm")),
+            len(self.log) - 1 - self.log[::-1].index(("main", "fork")),
+        )
+        self.assertEqual(handoff.consume(2, self.expert), (self.shared, self.mask))
+        handoff.assert_clear()
 
     def test_absent_stream_keeps_serial_shared_path(self):
         self.flags.welm_mk_dp8_aux_stream = None
