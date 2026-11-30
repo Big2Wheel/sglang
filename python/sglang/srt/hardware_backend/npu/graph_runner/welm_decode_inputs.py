@@ -4,6 +4,7 @@ import torch
 import torch_npu
 import triton
 import triton.language as tl
+from megakernel._capture_access import record_launch
 from megakernel.native.welm.decode_pages_child import decode_pages_child
 from megakernel.native.welm.oe_lookup_child import oe_lookup_child
 from megakernel.triton import native
@@ -49,10 +50,11 @@ def try_decode_pages(backend, batch, metadata):
         or any(t.data_ptr() % 32 for t in (full, swa, swa_slots))
     ):
         return False
-    _decode_pages[(32,)](
-        *tensors, request_map.stride(0), request_map.shape[1], mapping.numel(), 2048, 512,
-        compile_mode="simd",
-    )
+    with record_launch(tensors[:5], tensors[5:]):
+        _decode_pages[(32,)](
+            *tensors, request_map.stride(0), request_map.shape[1], mapping.numel(), 2048, 512,
+            compile_mode="simd",
+        )
     return True
 
 
@@ -96,5 +98,6 @@ def try_local_oe_lookup(ids, embeddings, vocab_sizes):
 
     with use_symmetric_memory(get_tp_group(), disabled=not is_allocation_symmetric()):
         output = torch.empty((8, 2048), dtype=torch.bfloat16, device=ids.device)
-    _oe_lookup[(8,)](ids, *weights, output, ids.stride(0), 512)
+    with record_launch((ids, *weights), (output,)):
+        _oe_lookup[(8,)](ids, *weights, output, ids.stride(0), 512)
     return output

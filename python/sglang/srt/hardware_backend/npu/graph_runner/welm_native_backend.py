@@ -12,6 +12,23 @@ from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
 )
 
 _capturing = ContextVar("sglang_welm_native_capture", default=False)
+_branch_activations = ContextVar("welm_decode_branch_activations", default=None)
+
+
+def keep_branch_activations(*values):
+    """Reserve these tensors until fixed capture has bound the decode graph."""
+    activations = _branch_activations.get()
+    if activations is not None:
+        activations.extend(values)
+
+
+@contextmanager
+def _bind_branch_activations():
+    token = _branch_activations.set([])
+    try:
+        yield
+    finally:
+        _branch_activations.reset(token)
 
 
 @contextmanager
@@ -170,8 +187,11 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
                 if welm_native_decode_capture_active(capture_inputs):
                     from megakernel.native.welm import FIXED_TENSOR_ABIS, FIXED_TILE_PLAN_BUILDERS
 
-                    plan = capture_fixed(forward_fn, directory, prepared=True, tensor_abis=FIXED_TENSOR_ABIS,
-                                             tile_plan_builders=FIXED_TILE_PLAN_BUILDERS)
+                    with _bind_branch_activations():
+                        plan = capture_fixed(
+                            forward_fn, directory, prepared=True, tensor_abis=FIXED_TENSOR_ABIS,
+                            tile_plan_builders=FIXED_TILE_PLAN_BUILDERS, preserve_sdk_order=False,
+                        )
                 else:
                     plan = capture_fixed(forward_fn, directory, prepared=True)
         except BaseException:

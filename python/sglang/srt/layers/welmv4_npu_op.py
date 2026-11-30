@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Optional, Sequence
 
 import torch
@@ -2593,26 +2594,31 @@ def welmv4_oe_hash_decode_4way_npu(
     if batch_size == 0:
         return output
     num_tasks = triton.cdiv(batch_size, block_b)
-    _welmv4_oe_hash_decode_4way_kernel[
-        _welmv4_1d_grid(num_tasks, input_ids.device)
-    ](
-        input_ids,
-        token_table,
-        req_pool_indices,
-        column_starts,
-        output,
-        batch_size,
-        token_table.shape[1],
-        num_tasks,
-        VOCAB_SIZE=int(vocab_size),
-        OE_V0=oe_v0,
-        OE_V1=oe_v1,
-        OE_V2=oe_v2,
-        OE_V3=oe_v3,
-        HASH_MUL=_WELMV4_OE_HASH_MULTIPLIER,
-        BLOCK_B=block_b,
-        **options,
-    )
+    access = nullcontext()
+    if use_welm_native_triton():
+        from megakernel._capture_access import record_launch
+        access = record_launch((input_ids, token_table, req_pool_indices, column_starts), (output,))
+    with access:
+        _welmv4_oe_hash_decode_4way_kernel[
+            _welmv4_1d_grid(num_tasks, input_ids.device)
+        ](
+            input_ids,
+            token_table,
+            req_pool_indices,
+            column_starts,
+            output,
+            batch_size,
+            token_table.shape[1],
+            num_tasks,
+            VOCAB_SIZE=int(vocab_size),
+            OE_V0=oe_v0,
+            OE_V1=oe_v1,
+            OE_V2=oe_v2,
+            OE_V3=oe_v3,
+            HASH_MUL=_WELMV4_OE_HASH_MULTIPLIER,
+            BLOCK_B=block_b,
+            **options,
+        )
     return output[:, :batch_size] if output.shape[1] != batch_size else output
 
 

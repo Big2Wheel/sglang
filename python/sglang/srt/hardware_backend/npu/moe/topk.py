@@ -69,7 +69,7 @@ def fused_expert_bias_topk_npu(
     # and expert bias are FP32, so the casts are normally no-ops.
     logits_fp32 = router_logits.to(torch.float32)
     bias_fp32 = expert_bias.to(device=router_logits.device, dtype=torch.float32)
-    op_weights, topk_ids, _ = torch.ops.npu.npu_moe_gating_top_k(
+    op_weights, topk_ids, norm_out = torch.ops.npu.npu_moe_gating_top_k(
         logits_fp32,
         k=top_k,
         bias=bias_fp32,
@@ -82,6 +82,10 @@ def fused_expert_bias_topk_npu(
         routed_scaling_factor=1.0,
         eps=float(1e-20),
     )
+
+    from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import keep_branch_activations
+
+    keep_branch_activations(logits_fp32, op_weights, topk_ids, norm_out)
 
     if (
         renormalize
