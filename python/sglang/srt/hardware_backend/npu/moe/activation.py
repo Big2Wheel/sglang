@@ -8,7 +8,7 @@ from sglang.srt.distributed.communication_op import (
     tensor_model_parallel_all_gather,
 )
 from sglang.srt.layers.activation import GeluAndMul
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 
 
 # =============================================================================
@@ -77,9 +77,22 @@ class NPUSwigluDeepEPKernel(BaseActivation):
         group_list: torch.Tensor,
         group_list_type: int,
     ):
-        hidden_states, per_token_scale = self._kernel(
-            hidden_states, group_list, group_list_type, need_quant=self.need_quant
-        )
+        if get_forward().welm_mk_dp8_aux_stream is not None:
+            # The stock Triton launcher takes pointers directly, without a
+            # Torch schema. In BF16 it writes the output but not its scale.
+            from megakernel._capture_access import record_launch_outputs
+
+            if self.need_quant:
+                raise RuntimeError("WeLM dual-stream Decode requires BF16 expert activation")
+            with record_launch_outputs((hidden_states, group_list)) as set_outputs:
+                hidden_states, per_token_scale = self._kernel(
+                    hidden_states, group_list, group_list_type, need_quant=False
+                )
+                set_outputs((hidden_states,))
+        else:
+            hidden_states, per_token_scale = self._kernel(
+                hidden_states, group_list, group_list_type, need_quant=self.need_quant
+            )
         if self.need_quant:
             return hidden_states, per_token_scale
         return hidden_states, None

@@ -39,6 +39,11 @@ _BLOCK1_OPERATORS = (
     "MaskedFill",
 )
 _BLOCK1_VARIANTS = (_BLOCK1_OPERATORS, _BLOCK1_OPERATORS[2:])
+_SHARED_EXPERT = ("MatMulV3", "SwiGlu", "MatMulV3")
+_DUAL_ROUTER_VARIANTS = (
+    (*_BLOCK1_OPERATORS[:2], *_BLOCK1_OPERATORS[-3:]),
+    _BLOCK1_OPERATORS[-3:],
+)
 _BLOCK1_MASKED_NORM = "mmq_style_norm_after_attn_masked_kernel"
 _DISPATCH = "MoeLowLatencyDispatchV2"
 _COMBINE = "MoeLowLatencyCombineV2"
@@ -58,7 +63,9 @@ def _sdk_operator(name):
     return name[len(prefix) :].split("_", 1)[0]
 
 
-def _select_block1_groups(signatures, layers, layer_count, *, masked_norm_layers=()):
+def _select_block1_groups(
+    signatures, layers, layer_count, *, masked_norm_layers=(), shared_expert_dual=False
+):
     """Select only the local interval leading into stock DeepEP Dispatch."""
     if not layer_count or set(layers) != set(range(layer_count)):
         raise RuntimeError("WeLM MK block 1 requires a complete decoder capture")
@@ -85,13 +92,30 @@ def _select_block1_groups(signatures, layers, layer_count, *, masked_norm_layers
             )
         end = dispatches[0]
         masked = layer in masked_norm_layers
-        expected = _BLOCK1_VARIANTS[masked]
+        if shared_expert_dual:
+            end -= len(_SHARED_EXPERT)
+            if end < start or families[end : end + len(_SHARED_EXPERT)] != _SHARED_EXPERT:
+                raise RuntimeError(
+                    f"WeLM MK shared-expert launch order changed in layer {layer}"
+                )
+            expected = _DUAL_ROUTER_VARIANTS[masked]
+        else:
+            expected = _BLOCK1_VARIANTS[masked]
         begin = end - len(expected)
         if begin < start or families[begin:end] != expected:
             raise RuntimeError(
                 f"WeLM MK block 1 launch order changed in layer {layer}: "
                 f"expected={expected}, actual={families[max(start, begin - 2):end]}"
             )
+        if shared_expert_dual:
+            actual_streams = tuple(
+                row.get("stream_id") for row in signatures[begin : dispatches[0] + 1]
+            )
+            expected_streams = (0,) * len(expected) + (1,) * len(_SHARED_EXPERT) + (0,)
+            if actual_streams != expected_streams:
+                raise RuntimeError(
+                    f"WeLM MK Router/Shared/Dispatch streams changed in layer {layer}"
+                )
         norm_indices = tuple(
             i for i in range(start, cursor) if names[i] == _BLOCK1_MASKED_NORM
         )
@@ -146,6 +170,114 @@ def _audit_block1_groups(graph, groups):
         raise RuntimeError(
             f"WeLM MK block 1 expected {len(expected)} exact PKs, found {len(found)}"
         )
+
+
+def _audit_shared_expert_dual(graph, groups, layers, bucket):
+    """Verify physical streams, events, and packet kinds in the prepared sequence."""
+    stream_audit = graph.audit_dual_stream()  # Fails closed on any byte overlap.
+    stream_ids = stream_audit["stream_ids"]
+    steps = graph.steps
+    events = [
+        (i, step["stream_event"])
+        for i, step in enumerate(steps)
+        if isinstance(step, dict) and "stream_event" in step
+    ]
+    if len(groups) != layers or len(events) != 4 * layers or graph.host_boundary_count:
+        raise RuntimeError(
+            "WeLM MK dual requires one fork/join per layer and zero Torch boundaries"
+        )
+
+    def sdk(step, index, operator):
+        return type(index) is int and _stock_sdk_step(step, index, operator) and all(
+            step[key] == graph.tasks[index][key] for key in ("name", "blocks")
+        )
+
+    def records(step):
+        if isinstance(step, dict):
+            if "index" not in step or "name" not in step:
+                raise RuntimeError("WeLM MK dual routed chain contains an unbound step")
+            return ((step["index"], step["name"]),)
+        return tuple(zip(step.task_indices, step.kernel_names, strict=True))
+
+    known_aux = set()
+    widths = []
+    for layer, (begin, end) in enumerate(groups):
+        fork, fork_wait, join, join_wait = events[layer * 4 : (layer + 1) * 4]
+        start, finish = fork[0], join[0]
+        if (
+            (fork[1], fork_wait[1], join[1], join_wait[1])
+            != (
+                (0, "record", 2 * layer),
+                (1, "wait", 2 * layer),
+                (1, "record", 2 * layer + 1),
+                (0, "wait", 2 * layer + 1),
+            )
+            or fork_wait[0] != start + 1
+            or join_wait[0] != finish + 1
+            or start < 1
+            or finish < start + 6
+            or finish + 2 >= len(steps)
+        ):
+            raise RuntimeError(f"WeLM MK dual fork/join order changed in layer {layer}")
+        router = steps[start - 1]
+        if (
+            isinstance(router, dict)
+            or tuple(router.task_indices) != tuple(range(begin, end))
+            or tuple(map(_sdk_operator, router.kernel_names)) not in _DUAL_ROUTER_VARIANTS
+            or any(stream_ids[i] != 0 for i in router.task_indices)
+        ):
+            raise RuntimeError(
+                f"WeLM MK dual Router PK not immediately before fork in layer {layer}"
+            )
+        widths.append(end - begin)
+        aux_steps = steps[start + 2 : start + 5]
+        for index, (step, op) in enumerate(zip(aux_steps, _SHARED_EXPERT, strict=True), end):
+            if stream_ids[index] != 1 or not sdk(step, index, op):
+                raise RuntimeError(
+                    f"WeLM MK dual shared expert is not three SDK globals in layer {layer}"
+                )
+            known_aux.add(index)
+
+        routed = steps[start + 5 : finish]
+        if (
+            not routed
+            or not sdk(routed[0], end + len(_SHARED_EXPERT), _DISPATCH)
+            or not isinstance(routed[-1], dict)
+            or not sdk(routed[-1], routed[-1].get("index"), _COMBINE)
+        ):
+            raise RuntimeError(
+                f"WeLM MK dual requires stock Dispatch/Combine around routed MoE in layer {layer}"
+            )
+        middle = [record for step in routed[1:-1] for record in records(step)]
+        middle_ops = tuple(_sdk_operator(name) or name for _, name in middle)
+        gmm_swiglu = ("GroupedMatmul", "_swiglu_quant_kernel", "GroupedMatmul")
+        if middle_ops not in (gmm_swiglu, (*gmm_swiglu, "Cast")) or any(
+            stream_ids[i] != 0 for step in routed for i, _ in records(step)
+        ):
+            raise RuntimeError(
+                f"WeLM MK dual main routed-expert chain changed in layer {layer}: {middle_ops}"
+            )
+        merge = records(steps[finish + 2])
+        expected_merge = (
+            "_welm_postmoe_add_mask" if bucket == 1 else "_welm_postmoe_add_mask_rows"
+        )
+        if len(merge) != 1 or merge[0][1] != expected_merge or stream_ids[merge[0][0]] != 0:
+            raise RuntimeError(
+                f"WeLM MK dual join is not immediately before PostMoE in layer {layer}"
+            )
+    if known_aux != {i for i, s in enumerate(stream_ids) if s == 1}:
+        raise RuntimeError("WeLM MK dual observed auxiliary work outside shared expert")
+    return {
+        "forks": layers,
+        "joins": layers,
+        "aux_sdk_kernels": len(known_aux),
+        "attention_aux_launches": 0,
+        "router_widths": widths,
+        "steps": len(steps),
+        "scopes": graph.scope_count,
+        "overlap_bytes": 0,
+        "retained_memory": graph.retained_memory,
+    }
 
 
 def _audit_dp8_kv_write(graph, ranges, layers, bindings):
@@ -318,8 +450,10 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         ):
             raise ValueError(
                 "Optimized WeLM MK Decode requires Ascend 950, unquantized BF16, "
-                "single-stream DP8EP8 and a complete decoder stack"
+                "DP8EP8 with the legacy multistream switch off and a complete decoder stack"
             )
+        self._shared_expert_aux_stream = None
+        self._shared_expert_caller_stream = None
         self._native_router_sigmoid = envs.SGLANG_WELMV4_MK_DECODE_TOPK_MODE3.get()
         if self._native_router_sigmoid or envs.SGLANG_WELMV4_MK_DECODE_FLASH_KV_BOUND.get():
             if (
@@ -501,7 +635,7 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         return layers
 
     @contextmanager
-    def _decode_capture_scope(self, bucket):
+    def _decode_capture_scope(self, bucket, *, aux_stream=None):
         if not self._stock_dp8_decode:
             yield
             return
@@ -509,7 +643,9 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         with (
             router_capture_scope(bucket if self._decode_opt else None),
             postmoe_capture_scope(bucket if self._decode_opt else 0),
-            get_forward().scoped(welm_mk_dp8_decode_bucket=bucket)
+            get_forward().scoped(
+                welm_mk_dp8_decode_bucket=bucket, welm_mk_dp8_aux_stream=aux_stream
+            )
             if self._decode_opt
             else nullcontext(),
         ):
@@ -525,6 +661,8 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         # its allocations; there is no Torch graph pool in direct mode.
         self._capture_stream = stream
         try:
+            if getattr(self, "_decode_opt", False) and self._shared_expert_aux_stream is None:
+                self._shared_expert_aux_stream = self._device_module.Stream(device=self._device_id)
             yield
         finally:
             self._capture_stream = None
@@ -575,10 +713,18 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                 "Multi-row WeLM MegaKernel Decode requires direct replay "
                 "and a capture bucket of 2, 4, or 8 outside DP8"
             )
-        if self._decode_opt and (
-            shape_key.stream_idx is not None or shape_key.variant_label is not None
-        ):
-            raise ValueError("Optimized WeLM MK Decode requires a fixed, single-stream shape")
+        aux_stream = main_stream = None
+        if self._decode_opt:
+            if shape_key.stream_idx is not None or shape_key.variant_label is not None:
+                raise ValueError("Optimized WeLM MK Decode requires a fixed bucket shape")
+            main_stream, aux_stream = self._capture_stream, self._shared_expert_aux_stream
+            if (
+                main_stream is None
+                or aux_stream is None
+                or aux_stream == main_stream
+                or self._device_module.current_stream() != main_stream
+            ):
+                raise RuntimeError("WeLM MK requires the two bound Decode capture streams")
         scope_options = self._decode_capture_options(bucket)
         # The runner owns and initializes the fixed inputs, attention metadata,
         # scratch KV slots, and DeepEP mode. Capture is entered in the same
@@ -593,12 +739,21 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         if self._stock_dp8_decode:
             unwrapped = capture_forward
 
-            def capture_forward():
-                with self._decode_capture_scope(bucket):
+            def capture_forward(*, aux=None):
+                with self._decode_capture_scope(bucket, aux_stream=aux):
                     return unwrapped()
 
+        # Bootstrap only discovers attention metadata; it has no MK stream
+        # recorder. Enable the side stream in static export and fixed capture.
+        record_forward = (
+            (lambda: capture_forward(aux=aux_stream))
+            if aux_stream is not None
+            else capture_forward
+        )
+        aux_option = {"aux_stream": aux_stream} if aux_stream is not None else {}
+
         def capture_outputs():
-            output = capture_forward()
+            output = record_forward()
             if not isinstance(output, LogitsProcessorOutput):
                 raise TypeError(
                     "Expected WeLM Decode logits at the model graph boundary"
@@ -650,7 +805,7 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
             self._phase,
         )
         with LowerConcats():
-            prepare_static(capture_forward, path)
+            prepare_static(record_forward, path, **aux_option)
         if post_warmup_hook is not None:
             post_warmup_hook()
         self._device_module.synchronize()
@@ -674,6 +829,7 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                     ranges,
                     self._layer_count,
                     masked_norm_layers=masked_norm_layers,
+                    shared_expert_dual=aux_stream is not None,
                 )
                 return block1_groups
 
@@ -718,6 +874,7 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                             else {}
                         ),
                         **scope_options,
+                        **aux_option,
                     )
             finally:
                 metadata.welm_mk_defer_page_prologue = False
@@ -774,7 +931,11 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
             )
         if self._decode_opt:
             try:
-                _audit_block1_groups(graph, block1_groups)
+                dual_audit = _audit_shared_expert_dual(
+                    graph, block1_groups, self._layer_count, bucket
+                )
+                free_bytes, total_bytes = self._device_module.mem_get_info(self._device_id)
+                dual_audit.update(npu_free_bytes=free_bytes, npu_total_bytes=total_bytes)
                 kv_audit = _audit_dp8_kv_write(graph, ranges, kv_layers, kv_bindings)
             except Exception:
                 graph.reset()
@@ -789,6 +950,11 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
                 "WeLM MK block 1 layer widths: shape=%s widths=%s",
                 shape_key,
                 [end - begin for begin, end in block1_groups],
+            )
+            logger.info(
+                "WeLM MK shared expert dual audit: shape=%s audit=%s",
+                shape_key,
+                json.dumps(dual_audit, separators=(",", ":")),
             )
             logger.info(
                 "welm-mk DP8 KV write audited: bucket=%d steps=%d scopes=%d layers=%s",
@@ -866,7 +1032,19 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
             if self._direct_replay:
                 # The MK replay lock and stream ordering cover both metadata
                 # producers and submission of the prepared device sequence.
-                graph.replay_direct(before_launch=update_metadata)
+                if getattr(self, "_decode_opt", False):
+                    # Buckets share scheduler-owned inputs. Keep all of them on
+                    # the same caller stream; MK binds it on first submission.
+                    caller = self._device_module.current_stream()
+                    bound = self._shared_expert_caller_stream
+                    if bound is not None and caller != bound:
+                        raise RuntimeError("WeLM MK dual Decode replay caller stream changed")
+                    graph.replay_direct(before_launch=update_metadata)
+                    if bound is None:
+                        self._shared_expert_caller_stream = caller
+                        logger.info("WeLM MK dual decode replay stream bridge=False")
+                else:
+                    graph.replay_direct(before_launch=update_metadata)
             elif captured_inputs is None:
                 graph.replay()
             else:
@@ -906,4 +1084,5 @@ class WelmMKDecodeBackend(NPUCudaGraphBackend):
         self._replays.clear()
         self._metadata.clear()
         self._ineligible_shapes.clear()
+        self._shared_expert_aux_stream = self._shared_expert_caller_stream = None
         self._directory.cleanup()

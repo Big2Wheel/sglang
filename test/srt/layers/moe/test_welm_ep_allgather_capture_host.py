@@ -42,7 +42,7 @@ def load_backend_methods():
         if isinstance(node, ast.ClassDef) and node.name == "WelmMKDecodeBackend"
     )
     methods = [x for x in cls.body if isinstance(x, ast.FunctionDef)
-               and x.name in ("capture_one", "_capture_one")]
+               and x.name in ("capture_one", "_capture_one", "_decode_capture_options")]
     for node in methods:
         node.decorator_list.clear()
     glob = dict(fields=fields, Path=Path, LogitsProcessorOutput=Output,
@@ -105,6 +105,7 @@ class TestBackendWiring(unittest.TestCase):
         key = Shape(1)
         backend.__dict__.update(
             _direct_replay=False, _ep_allgather_group=group, _layer_count=1,
+            _stock_dp8_decode=False, _decode_opt=False,
             _decoder_layers=(layer,),
             _mask_norm_layers=(0,), _native_router_sigmoid=True, _phase="DECODE",
             _fuse_decode_kv_prologue=True, _graphs={}, _outputs={}, _metadata={},

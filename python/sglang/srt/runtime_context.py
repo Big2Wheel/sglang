@@ -491,6 +491,8 @@ class ForwardFlags:
         "deepep_num_max_dispatch_tokens_override": None,
         # Common padded bucket during optimized WeLM MK DP8 Decode capture.
         "welm_mk_dp8_decode_bucket": None,
+        # Private shared-expert stream during MK preparation and recording only.
+        "welm_mk_dp8_aux_stream": None,
     }
 
     # Read/written inside compiled graphs (vocab embedding, communicator,

@@ -1147,6 +1147,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         *,
         native_router_sigmoid: bool = False,
         batched_postmerge_mask: bool = False,
+        mk_shared_expert_stream=None,
     ) -> torch.Tensor:
         if allow_inplace_expert_shared_merge and return_components:
             raise RuntimeError(
@@ -1163,6 +1164,21 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
         fuse_shared_this_call = shared_kwargs is not None
         moe_a2a_backend = get_moe_a2a_backend()
+        if mk_shared_expert_stream is not None:
+            if (
+                not moe_a2a_backend.is_deepep()
+                or self.shared_expert is None
+                or self.shared_expert_gate is not None
+                or use_welm_local_ep_moe
+                or use_welm_prefill_megamoe
+                or use_reduce_scatter
+                or return_components
+                or not batched_postmerge_mask
+                or not fuse_postmerge_mask
+                or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+            ):
+                raise RuntimeError("WeLM MK shared-expert stream requires fixed DeepEP Decode")
+            from megakernel import fork_aux_stream, join_aux_stream
         is_prefill_batch = (
             forward_batch is not None
             and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed(
@@ -1315,6 +1331,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 and not fuse_shared_this_call
                 and not enable_npu_shared_alt_stream
                 and not enable_npu_megamoe_shared_gate_up_overlap
+                and mk_shared_expert_stream is None
             ):
                 shared_output = self._forward_shared_expert(hidden_states)
             if _is_npu:
@@ -1402,6 +1419,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 invalid_row_mask=invalid_row_mask,
                 invalid_topk_id=invalid_topk_id,
             )
+        if mk_shared_expert_stream is not None:
+            # Routing (including padded weights) precedes the fork, so the two
+            # arms only share immutable hidden rows during expert execution.
+            fork_aux_stream()
+            with torch.get_device_module().stream(mk_shared_expert_stream):
+                shared_output = self._forward_shared_expert(hidden_states)
         if enable_npu_prefill_normal_shared_overlap:
             # Ordinary non-mirror prefill keeps LOCAL token rows and DeepEP
             # NORMAL+AllGather starts with communication. Launch only after
@@ -1466,6 +1489,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
         else:
             experts_output = self.experts(hidden_states, topk_output)
+        if mk_shared_expert_stream is not None:
+            # DeepEP Combine has been enqueued; the following PostMoE consumes
+            # both results on main. MK retains the aux allocation until reset.
+            join_aux_stream()
         if return_components and skip_component_output:
             if enable_npu_shared_alt_stream:
                 # This early return hands shared_output to the caller, so it is

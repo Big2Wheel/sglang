@@ -1789,6 +1789,16 @@ class WelmDpAttentionExecutor:
                 and not forward_batch.is_extend_in_batch
             )
         )
+        capture = get_forward()
+        mk_shared_expert_stream = capture.welm_mk_dp8_aux_stream
+        if mk_shared_expert_stream is not None and not (
+            in_target_native_capture()
+            and router_bucket is not None
+            and router_bucket == postmoe_bucket == capture.welm_mk_dp8_decode_bucket
+            and plan.decode_rs_ag_enabled
+            and plan.attn_tp_size == plan.moe_tp_size == 1
+        ):
+            raise ValueError("WeLM MK shared-expert stream requires the fixed DP8 Decode bucket")
         mlp_output = layer.mlp(
             state.hidden_states,
             None,
@@ -1804,6 +1814,11 @@ class WelmDpAttentionExecutor:
             fuse_postmerge_mask=fuse_postmerge_mask,
             native_router_sigmoid=native_router_sigmoid,
             batched_postmerge_mask=postmoe_bucket is not None,
+            **(
+                {"mk_shared_expert_stream": mk_shared_expert_stream}
+                if mk_shared_expert_stream is not None
+                else {}
+            ),
         )
         state.hidden_states = self._store_final_components(layer, mlp_output)
         if not fuse_postmerge_mask:

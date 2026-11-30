@@ -908,6 +908,52 @@ def _can_retain_welm_ll_topk_int32(
     )
 
 
+def _record_welm_ll_combine(buffer, hidden_states, topk_ids, topk_weights, handle):
+    """The stock Ascend LL runtime submits one opaque C++ Combine launch."""
+    from megakernel._capture_access import _ACTIVE, record_launch_outputs
+
+    if _ACTIVE.get() is None:
+        return nullcontext()  # The preparation pass does not record arguments.
+    strategy = buffer.low_latency_strategy
+    if (
+        type(strategy).__module__ != "deep_ep.strategies.low_latency_strategy"
+        or type(strategy).__name__ != "DefaultLowLatencyCommStrategy"
+        or hidden_states.dtype != torch.bfloat16
+        or topk_ids.dtype != torch.int32
+        or topk_weights.dtype != torch.float32
+        or topk_ids.shape[0] != get_forward().welm_mk_dp8_decode_bucket
+        or not isinstance(handle, tuple)
+        or len(handle) != 7
+        or not callable(getattr(getattr(strategy, "runtime", None), "low_latency_combine", None))
+    ):
+        raise RuntimeError("WeLM dual Decode requires the stock DeepEP LL Combine ABI")
+    src_info, layout_range, _, _, _, packed_recv_count, _ = handle
+    return record_launch_outputs((
+        hidden_states, topk_ids, topk_weights, src_info, layout_range, packed_recv_count,
+    ))
+
+
+def _record_welm_ll_dispatch(buffer, hidden_states, topk_ids, topk_weights, *, quantized):
+    """Attribute the one stock C++ Dispatch launch without changing its handle."""
+    from megakernel._capture_access import _ACTIVE, record_launch_outputs
+
+    if _ACTIVE.get() is None:
+        return nullcontext()
+    strategy = buffer.low_latency_strategy
+    if (
+        quantized
+        or not _can_retain_welm_ll_topk_int32(
+            hidden_states, topk_ids, topk_weights, strategy,
+            capture_bucket=get_forward().welm_mk_dp8_decode_bucket,
+        )
+        or not callable(getattr(getattr(strategy, "runtime", None), "low_latency_dispatch", None))
+    ):
+        raise RuntimeError("WeLM dual Decode requires the stock DeepEP LL Dispatch ABI")
+    # BF16 DefaultLowLatencyCommStrategy passes x and INT32 ids to the C++
+    # runtime; topk_weights is an argument only to the strategy, not the kernel.
+    return record_launch_outputs((hidden_states, topk_ids))
+
+
 class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     def __init__(self, return_recv_hook: bool, **kwargs):
         super().__init__(**kwargs)
@@ -1078,8 +1124,16 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         )
         buffer = self._get_buffer()
         _deepep_precompile_tp_barrier()
-        packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = (
-            buffer.low_latency_dispatch(
+        capture = (
+            _record_welm_ll_dispatch(
+                buffer, hidden_states, topk_ids, topk_weights,
+                quantized=self.use_fp8 or self.use_nvfp4 or input_global_scale is not None,
+            )
+            if get_forward().welm_mk_dp8_aux_stream is not None
+            else nullcontext()
+        )
+        with capture as set_outputs:
+            packed_recv_hidden, self.packed_recv_count, self.handle, event, hook = buffer.low_latency_dispatch(
                 hidden_states,
                 topk_ids,
                 call_capacity,
@@ -1100,7 +1154,13 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 return_recv_hook=self.return_recv_hook,
                 **fp8_deepgemm_scale_opts,
             )
-        )
+            if set_outputs is not None:
+                if not isinstance(self.handle, tuple) or len(self.handle) != 7:
+                    raise RuntimeError("Unexpected stock DeepEP LL Dispatch handle")
+                set_outputs((
+                    packed_recv_hidden, self.packed_recv_count,
+                    self.handle[0], self.handle[1], self.handle[6],
+                ))
         return packed_recv_hidden, self.packed_recv_count, event, hook
 
     def combine_a(
@@ -1174,15 +1234,23 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
 
         with ctx:
             _deepep_precompile_tp_barrier()
-            combined_hidden_states, event, hook = buffer.low_latency_combine(
-                x=hidden_states,
-                topk_idx=topk_ids,
-                topk_weights=topk_weights,
-                handle=self.handle,
-                async_finish=not self.return_recv_hook,
-                return_recv_hook=self.return_recv_hook,
-                **overlap_args_dict,
+            capture = (
+                _record_welm_ll_combine(buffer, hidden_states, topk_ids, topk_weights, self.handle)
+                if get_forward().welm_mk_dp8_aux_stream is not None
+                else nullcontext()
             )
+            with capture as set_outputs:
+                combined_hidden_states, event, hook = buffer.low_latency_combine(
+                    x=hidden_states,
+                    topk_idx=topk_ids,
+                    topk_weights=topk_weights,
+                    handle=self.handle,
+                    async_finish=not self.return_recv_hook,
+                    return_recv_hook=self.return_recv_hook,
+                    **overlap_args_dict,
+                )
+                if set_outputs is not None:
+                    set_outputs((combined_hidden_states,))
 
         self.packed_recv_count = self.handle = None
         return combined_hidden_states, event, hook
