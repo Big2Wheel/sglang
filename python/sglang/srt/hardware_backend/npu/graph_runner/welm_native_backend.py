@@ -27,6 +27,16 @@ def welm_native_capture_active() -> bool:
     return _capturing.get()
 
 
+def welm_native_decode_capture_active(forward_batch) -> bool:
+    # Ordinary decode is captured on a single stream.
+    return (
+        welm_native_capture_active()
+        and forward_batch is not None
+        and forward_batch.spec_info is None
+        and forward_batch.forward_mode.is_decode_or_idle()
+    )
+
+
 @cache
 def get_welm_triton_native():
     """Return the public MK binder when Triton supports the MK child ABI."""
@@ -157,7 +167,12 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
                     post_warmup_hook()
                 self.device.synchronize()
                 self.tp_group.barrier()
-                plan = capture_fixed(forward_fn, directory, prepared=True)
+                if welm_native_decode_capture_active(capture_inputs):
+                    from megakernel.native.welm import FIXED_TENSOR_ABIS
+
+                    plan = capture_fixed(forward_fn, directory, prepared=True, tensor_abis=FIXED_TENSOR_ABIS)
+                else:
+                    plan = capture_fixed(forward_fn, directory, prepared=True)
         except BaseException:
             self._retain_if_failed(self, forward_fn, capture_inputs, schedules)
             raise

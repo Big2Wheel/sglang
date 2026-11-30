@@ -4,7 +4,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 from torch.nn.parameter import Parameter, UninitializedParameter
@@ -607,7 +607,11 @@ class VocabParallelEmbedding(torch.nn.Module):
         return output_parallel
 
     def concat_and_reduce_local_outputs(
-        self, outputs: Sequence[torch.Tensor], dim: int = -1
+        self,
+        outputs: Sequence[torch.Tensor],
+        dim: int = -1,
+        *,
+        try_concat: Optional[Callable[[Sequence[torch.Tensor], int], Optional[torch.Tensor]]] = None,
     ) -> torch.Tensor:
         """Native-concat local shards, then issue one correctly grouped reduce.
 
@@ -621,7 +625,9 @@ class VocabParallelEmbedding(torch.nn.Module):
             get_tp_group(), disabled=not is_allocation_symmetric()
         )
         with symm_alloc:
-            output_parallel = torch.cat(tuple(outputs), dim=dim)
+            output_parallel = try_concat(outputs, dim) if try_concat is not None else None
+            if output_parallel is None:
+                output_parallel = torch.cat(tuple(outputs), dim=dim)
         return self.reduce_local_output(output_parallel)
 
     def forward(self, input_):

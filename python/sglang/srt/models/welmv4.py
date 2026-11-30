@@ -110,6 +110,11 @@ if is_npu():
         prepare_weight_cache,
         wait_cmo_stream,
     )
+    from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+        use_welm_native_triton,
+        welm_native_capture_active,
+        welm_native_decode_capture_active,
+    )
     from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
         NPUMXFP8LinearMethod,
         _get_float8_e8m0fnu_dtype,
@@ -766,12 +771,14 @@ class Qwen2MoeMLP(nn.Module):
         x,
         should_allreduce_fusion: bool = False,
         use_reduce_scatter: bool = False,
+        keep_down_input=None,
     ):
         gate_up, _ = self.gate_up_proj(x)
         return self.forward_from_gate_up(
             gate_up,
             should_allreduce_fusion=should_allreduce_fusion,
             use_reduce_scatter=use_reduce_scatter,
+            keep_down_input=keep_down_input,
         )
 
     def forward_from_gate_up(
@@ -779,6 +786,7 @@ class Qwen2MoeMLP(nn.Module):
         gate_up: torch.Tensor,
         should_allreduce_fusion: bool = False,
         use_reduce_scatter: bool = False,
+        keep_down_input=None,
     ):
         """Finish the MLP after an optionally overlapped gate/up projection."""
         if self.swiglu_clamp_limit is not None and self.swiglu_clamp_limit > 0:
@@ -788,6 +796,8 @@ class Qwen2MoeMLP(nn.Module):
             x = gate * up
         else:
             x = self.act_fn(gate_up)
+        if keep_down_input is not None:
+            keep_down_input.append(x)
         x, _ = self.down_proj(
             x, skip_all_reduce=should_allreduce_fusion or use_reduce_scatter
         )
@@ -1027,12 +1037,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         gate_up: Optional[torch.Tensor] = None,
+        keep_down_input=None,
     ) -> Optional[torch.Tensor]:
         if self.shared_expert is None:
             return None
 
         if gate_up is None:
-            shared_output = self.shared_expert(hidden_states)
+            shared_output = self.shared_expert(hidden_states, keep_down_input=keep_down_input)
         else:
             shared_output = self.shared_expert.forward_from_gate_up(gate_up)
         if self.shared_expert_gate is not None:
@@ -1209,6 +1220,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             and self._resolve_deepep_mode_for_topk(True) == DeepEPMode.NORMAL
         )
+        shared_on_capture_stream = (
+            enable_npu_decode_like_dual_stream
+            and welm_native_decode_capture_active(forward_batch)
+        )
         enable_npu_shared_alt_stream = (
             enable_npu_decode_like_dual_stream
             or enable_npu_prefill_normal_shared_overlap
@@ -1305,8 +1320,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 hidden_states.device, layer_id=self.layer_id
             )
         else:
+            # Keep the down activation live until TopK has allocated its outputs.
+            single_stream_mk = (
+                _is_npu and self.shared_expert is not None and not fuse_shared_this_call
+                and not enable_npu_shared_alt_stream and not enable_npu_megamoe_shared_gate_up_overlap
+                and not force_serial_shared_expert and welm_native_decode_capture_active(forward_batch)
+            )
+            held_inputs = [] if single_stream_mk else None
             if (
                 self.shared_expert is not None
+                and not single_stream_mk
                 and not fuse_shared_this_call
                 and not enable_npu_shared_alt_stream
                 and not enable_npu_megamoe_shared_gate_up_overlap
@@ -1322,13 +1345,18 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 router_logits = mmq_style_router_linear(
                     hidden_states, self.gate.weight
                 )
+            if single_stream_mk:
+                shared_output = self._forward_shared_expert(hidden_states, keep_down_input=held_inputs)
             if enable_npu_decode_like_dual_stream:
                 # Start after the router Cube GEMM. The shared expert overlaps
                 # routing, dispatch, and the routed-expert path until final add;
                 # both paths only read the original hidden_states storage.
-                shared_output = process_shared_expert(
-                    hidden_states, self._forward_shared_expert
-                )
+                if shared_on_capture_stream:
+                    shared_output = self._forward_shared_expert(hidden_states)
+                else:
+                    shared_output = process_shared_expert(
+                        hidden_states, self._forward_shared_expert
+                    )
             if enable_npu_megamoe_shared_gate_up_overlap:
                 # The helper makes the shared stream wait for the router GEMM
                 # and input sanitization, then returns without blocking TopK.
@@ -1461,7 +1489,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         else:
             experts_output = self.experts(hidden_states, topk_output)
         if return_components and skip_component_output:
-            if enable_npu_shared_alt_stream:
+            if enable_npu_shared_alt_stream and not shared_on_capture_stream:
                 # This early return hands shared_output to the caller, so it is
                 # the consumption boundary.
                 wait_share_stream()
@@ -1484,7 +1512,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             ):
                 self.last_final_experts_output = experts_output
                 self.last_final_shared_output = shared_output
-            if enable_npu_shared_alt_stream:
+            if enable_npu_shared_alt_stream and not shared_on_capture_stream:
                 # Normal inference first consumes shared_output in this add.
                 wait_share_stream()
             if allow_inplace_expert_shared_merge:
@@ -3178,7 +3206,7 @@ class Qwen2MoeAttention(nn.Module):
         use_decode_like_stream_policy = (
             not is_prefill_batch or is_kv_mirror_prefill
         )
-        enable_npu_gate_alt_stream = (
+        start_gate_early = (
             _is_npu
             # Keep the phase-one graph policy: Gate stays on the main stream
             # after Flash, including when native Flash itself is captured.
@@ -3192,7 +3220,12 @@ class Qwen2MoeAttention(nn.Module):
             # the main stream after attention instead of overlapping it.
             and fused_qkv is None
         )
-        if enable_npu_gate_alt_stream:
+        enable_npu_gate_alt_stream = (
+            start_gate_early and not welm_native_decode_capture_active(forward_batch)
+        )
+        if start_gate_early and not enable_npu_gate_alt_stream:
+            gate = self.gate_proj(hidden_states)[0].unsqueeze(-1)
+        elif enable_npu_gate_alt_stream:
             device_module = torch.get_device_module()
             current_stream = device_module.current_stream()
             self.alt_stream.wait_stream(current_stream)
@@ -4906,23 +4939,33 @@ class Qwen2MoeModel(nn.Module):
         history_num_tokens = hashed_ids.shape[1]
         num_tokens = input_ids.numel()
 
-        emb_ngram = []
-        for i, vs in enumerate(self.oe_vocab_sizes):
-            input_ids_ngram_hashed_tmp = hashed_ids[i]
-            emb_ngram_tmp = (
-                oe_embed_modules[i].forward_local(input_ids_ngram_hashed_tmp)
-                if _is_npu
-                else oe_embed_modules[i](input_ids_ngram_hashed_tmp)
-            )
-            emb_ngram.append(emb_ngram_tmp)
-        if _is_npu:
-            # Four native local lookups + native concat + one OE all-reduce.
-            # Base embedding communication remains unchanged in this phase.
-            emb_ngram_concat = oe_embed_modules[0].concat_and_reduce_local_outputs(
-                emb_ngram, dim=-1
-            )
-        else:
-            emb_ngram_concat = torch.cat(emb_ngram, dim=-1)
+        emb_ngram_concat = None
+        if (_is_npu and prepared_ids is None and welm_native_decode_capture_active(forward_batch)
+                and use_welm_native_triton()):
+            from sglang.srt.hardware_backend.npu.graph_runner.welm_decode_inputs import try_local_oe_lookup
+
+            emb_ngram_concat = try_local_oe_lookup(hashed_ids, oe_embed_modules, self.oe_vocab_sizes)
+        if emb_ngram_concat is None:
+            emb_ngram = []
+            for i, vs in enumerate(self.oe_vocab_sizes):
+                input_ids_ngram_hashed_tmp = hashed_ids[i]
+                emb_ngram_tmp = (
+                    oe_embed_modules[i].forward_local(input_ids_ngram_hashed_tmp)
+                    if _is_npu
+                    else oe_embed_modules[i](input_ids_ngram_hashed_tmp)
+                )
+                emb_ngram.append(emb_ngram_tmp)
+            if _is_npu:
+                try_concat = None
+                if welm_native_capture_active():
+                    from megakernel.ops.sdk_concat import try_concat_many
+
+                    try_concat = try_concat_many
+                emb_ngram_concat = oe_embed_modules[0].concat_and_reduce_local_outputs(
+                    emb_ngram, dim=-1, try_concat=try_concat
+                )
+            else:
+                emb_ngram_concat = torch.cat(emb_ngram, dim=-1)
         emb_new, _ = oe_up_proj_module(emb_ngram_concat)
         hidden_states = (base_hidden_states[:history_num_tokens] + emb_new) / 2.0
         if history_num_tokens < num_tokens:

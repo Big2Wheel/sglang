@@ -19,7 +19,10 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_fia_nz,
     is_mla_preprocess_enabled,
 )
-from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import welm_native_capture_active
+from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+    use_welm_native_triton,
+    welm_native_capture_active,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.radix_attention import AttentionType
@@ -152,6 +155,8 @@ class ForwardMetadata:
     welm_flash_schedules_bound: bool = False
     # Ordinary prefill consumers use one Q per request, unlike source layers.
     welm_flash_mirror_q_lengths: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+    # Fixed device operand for the captured SWA write-location select.
+    swa_out_cache_loc_zero: Optional[torch.Tensor] = None
 
 
 class AscendAttnMaskBuilder:
@@ -1485,6 +1490,12 @@ class AscendAttnBackend(AttentionBackend):
     ) -> None:
         """Capture ordinary decode metadata from fixed registry input buffers."""
         metadata = self.forward_metadata
+        if (metadata.welm_flash_schedules_bound and self.is_hybrid_swa
+                and type(self.token_to_kv_pool) is SWAKVPool and use_welm_native_triton()):
+            from sglang.srt.hardware_backend.npu.graph_runner.welm_decode_inputs import try_decode_pages
+
+            if try_decode_pages(self, forward_batch, metadata):
+                return
         seq_lens = forward_batch.seq_lens
         valid_rows = seq_lens > 0
         self._prepare_welm_graph_page_tables_device(
@@ -1502,9 +1513,16 @@ class AscendAttnBackend(AttentionBackend):
             swa_write_locs = self.token_to_kv_pool.translate_loc_from_full_to_swa(
                 full_write_locs
             )
-            metadata.swa_out_cache_loc.copy_(
-                torch.where(valid_rows, swa_write_locs, 0)
-            )
+            dest = metadata.swa_out_cache_loc
+            zero = metadata.swa_out_cache_loc_zero
+            if (
+                welm_native_capture_active()
+                and zero is not None
+                and dest.dtype == swa_write_locs.dtype
+            ):
+                torch.where(valid_rows, swa_write_locs, zero, out=dest)
+            else:
+                dest.copy_(torch.where(valid_rows, swa_write_locs, 0))
 
         # seq_lens already aliases the registry input; no self-copy is needed.
         # cu_seqlens_q and max_seqlen_q are capture-bucket constants (one Q/row).
@@ -1778,6 +1796,8 @@ class AscendAttnBackend(AttentionBackend):
         if self.use_sliding_window_kv_pool and out_cache_loc is not None:
             num_tokens = out_cache_loc.shape[0]
             metadata.swa_out_cache_loc = self.swa_out_cache_loc_buf[:num_tokens]
+            if welm_decode_metadata_in_graph:
+                metadata.swa_out_cache_loc_zero = metadata.swa_out_cache_loc.new_zeros(())
         if not welm_decode_metadata_in_graph:
             metadata.seq_lens_cpu_list = seq_lens.cpu().int().tolist()
         metadata.seq_lens = seq_lens
