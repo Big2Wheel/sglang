@@ -4971,7 +4971,9 @@ class Qwen2MoeModel(nn.Module):
                 and use_welm_native_triton()):
             from sglang.srt.hardware_backend.npu.graph_runner.welm_decode_inputs import try_local_oe_lookup
 
-            emb_ngram_concat = try_local_oe_lookup(hashed_ids, oe_embed_modules, self.oe_vocab_sizes)
+            local = try_local_oe_lookup(hashed_ids, oe_embed_modules, self.oe_vocab_sizes)
+            if local is not None:
+                emb_ngram_concat = oe_embed_modules[0].reduce_local_output(local)
         if emb_ngram_concat is None:
             emb_ngram = []
             for i, vs in enumerate(self.oe_vocab_sizes):

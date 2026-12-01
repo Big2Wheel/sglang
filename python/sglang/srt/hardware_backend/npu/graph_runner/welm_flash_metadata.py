@@ -21,7 +21,7 @@ def _supported_lengths(seq_lens, cu_q, used_q, used_kv):
         return False
     batch = seq_lens.numel()
     if (
-        batch not in (1, 2, 4, 8, 12, 16)
+        batch == 0
         or seq_lens.device.type != "npu"
         or seq_lens.dtype not in (torch.int32, torch.int64)
         or any(t.dtype != torch.int32 for t in tensors[1:])
