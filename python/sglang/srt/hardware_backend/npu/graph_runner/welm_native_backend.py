@@ -185,12 +185,13 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
                 self.device.synchronize()
                 self.tp_group.barrier()
                 if welm_native_decode_capture_active(capture_inputs):
-                    from megakernel.native.welm import FIXED_TENSOR_ABIS, FIXED_TILE_PLAN_BUILDERS
+                    from megakernel.native.welm import FIXED_ACCESS_BUILDERS, FIXED_TENSOR_ABIS, FIXED_TILE_PLAN_BUILDERS
 
                     with _bind_branch_activations():
                         plan = capture_fixed(
                             forward_fn, directory, prepared=True, tensor_abis=FIXED_TENSOR_ABIS,
                             tile_plan_builders=FIXED_TILE_PLAN_BUILDERS, preserve_sdk_order=False,
+                            access_builders=FIXED_ACCESS_BUILDERS,
                         )
                 else:
                     plan = capture_fixed(forward_fn, directory, prepared=True)
