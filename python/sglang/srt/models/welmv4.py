@@ -2978,9 +2978,6 @@ class Qwen2MoeAttention(nn.Module):
         mk_decode = _is_npu and welm_native_decode_capture_active(forward_batch)
         # Head gating consumes the layer input independently of the QKV projection.
         gate = None
-        if mk_decode and self.gated_self_attention_headwise and hidden_states.shape[0] > 0:
-            gate = self.gate_proj(hidden_states)[0].unsqueeze(-1)
-            keep_branch_activations(gate)
         external_mirror = (
             _get_welm_mtp_mirror_state(forward_batch, self.kv_mirror_layer_idx)
             if self.is_nextn
@@ -3230,6 +3227,9 @@ class Qwen2MoeAttention(nn.Module):
         use_decode_like_stream_policy = (
             not is_prefill_batch or is_kv_mirror_prefill
         )
+        if mk_decode and self.gated_self_attention_headwise and hidden_states.shape[0] > 0:
+            gate = self.gate_proj(hidden_states)[0].unsqueeze(-1)
+            keep_branch_activations(gate)
         start_gate_early = (
             _is_npu
             # Keep the phase-one graph policy: Gate stays on the main stream
