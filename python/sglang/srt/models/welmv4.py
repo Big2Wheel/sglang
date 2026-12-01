@@ -3256,7 +3256,19 @@ class Qwen2MoeAttention(nn.Module):
             with device_module.stream(self.alt_stream):
                 gate = self.gate_proj(hidden_states)[0].unsqueeze(-1)
 
-        if fused_qkv is None:
+        kv_query = None
+        if (mk_decode and not self.is_nextn and fused_qkv is None and self.q_norm is None
+                and self.k_norm is not None and k is not None and v is not None
+                and not forward_batch.is_extend_in_batch and use_welm_native_triton()):
+            from sglang.srt.hardware_backend.npu.graph_runner.welm_attention_kv import try_attention_kv
+
+            kv_query = try_attention_kv(
+                get_attn_backend(), forward_batch, self.attn, q, k, v, self.k_norm.weight,
+                self.k_norm.eps, positions, self.rotary_emb,
+            )
+        if kv_query is not None:
+            q = kv_query
+        elif fused_qkv is None:
             # Pack V while its QKV siblings are still live. Only Q and K use RoPE.
             if mk_decode and k is not None and v is not None:
                 v = v.contiguous()
@@ -3385,7 +3397,7 @@ class Qwen2MoeAttention(nn.Module):
                 k,
                 v,
                 forward_batch,
-                save_kv_cache=not frozen_mtp_decode and fused_qkv is None,
+                save_kv_cache=not frozen_mtp_decode and fused_qkv is None and kv_query is None,
                 **attn_kwargs,
             )
         if self.gated_self_attention_headwise:
