@@ -1658,6 +1658,10 @@ class WelmDpAttentionExecutor:
         active_view: "WelmDpRowView",
     ) -> WelmDpLayerState:
         """Dispatch unique rows through existing LL, preserving prefill policy."""
+        from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+            welm_native_decode_capture_active,
+        )
+
         plan = self.runner_plan
         if state.hidden_layout is not WelmDpLayout.EP_SCATTERED:
             raise RuntimeError("WeLMv4 DeepEP LL requires scattered hidden rows")
@@ -1693,6 +1697,14 @@ class WelmDpAttentionExecutor:
             invalid_row_mask=invalid_mask,
             invalid_topk_id=None,
             allow_inplace_expert_shared_merge=True,
+            native_router_sigmoid=(
+                state.hidden_states.device.type == "npu"
+                and welm_native_decode_capture_active(forward_batch)
+                and plan.role is WelmRunnerRole.TARGET_DP
+                and not forward_batch.is_extend_in_batch
+                and state.hidden_states.dtype == torch.bfloat16
+                and layer.mlp.shared_expert is not None
+            ),
         )
         state.hidden_states = self._store_final_components(layer, mlp_output)
         state.hidden_states.masked_fill_(invalid_mask[:, None], 0)

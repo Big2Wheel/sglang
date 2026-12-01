@@ -1159,6 +1159,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         allow_inplace_expert_shared_merge: bool = False,
         resolved_moe_tp_group=None,
         resolved_moe_ep_group=None,
+        *,
+        native_router_sigmoid: bool = False,
     ) -> torch.Tensor:
         if allow_inplace_expert_shared_merge and return_components:
             raise RuntimeError(
@@ -1392,6 +1394,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         ),
                         expert_bias=self.expert_bias,
                         scoring_func_override=self.router_score_func,
+                        native_router_sigmoid=native_router_sigmoid,
                     )
                 else:
                     topk_output = self.topk.forward_native(

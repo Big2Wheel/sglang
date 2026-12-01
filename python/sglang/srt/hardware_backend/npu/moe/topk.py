@@ -1,3 +1,4 @@
+from functools import cache
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -21,6 +22,22 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+@cache
+def _has_arch35_topk(device_index: Optional[int]) -> bool:
+    """Mode 3 is implemented by the arch35 MoeGatingTopK tiler."""
+    if device_index is None:
+        return False
+    try:
+        import acl
+    except ImportError:
+        return False
+    get_info = getattr(acl.rt, "get_device_info", None)
+    if get_info is None:
+        return False
+    arch, status = get_info(device_index, 601)  # ACL_DEV_ATTR_NPU_ARCH
+    return status == 0 and arch == 3510
+
+
 def _apply_routed_scaling_after_renorm(
     topk_weights: torch.Tensor,
     topk_config: "TopKConfig",
@@ -42,11 +59,12 @@ def fused_expert_bias_topk_npu(
     top_k: int,
     scoring_func: str,
     renormalize: bool,
+    native_router_sigmoid: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run ungrouped expert-bias routing with Ascend MoeGatingTopK.
 
     ``expert_bias`` participates only in expert selection. Returned weights are
-    gathered from the un-biased normalized scores, matching WeLM's custom
+    taken from the un-biased scores, matching WeLM's custom
     routing callback. Ascend's native TopK tie order is intentionally used.
     """
     if scoring_func not in ("softmax", "sigmoid"):
@@ -65,8 +83,19 @@ def fused_expert_bias_topk_npu(
             f"got {tuple(expert_bias.shape)} for logits {tuple(router_logits.shape)}"
         )
 
-    # MoeGatingTopK requires x and bias to have the same dtype. WeLM's router
-    # and expert bias are FP32, so the casts are normally no-ops.
+    # WYL's mode 3 honors renorm=0 for the WeLM 512-expert, top-10 router.
+    use_mode3 = (
+        native_router_sigmoid
+        and scoring_func == "sigmoid"
+        and not renormalize
+        and top_k == 10
+        and router_logits.shape[0] > 0
+        and router_logits.shape[1] == 512
+        and router_logits.dtype == expert_bias.dtype == torch.float32
+        and router_logits.device == expert_bias.device
+        and _has_arch35_topk(router_logits.device.index)
+    )
+    # MoeGatingTopK requires x and bias to have the same dtype.
     logits_fp32 = router_logits.to(torch.float32)
     bias_fp32 = expert_bias.to(device=router_logits.device, dtype=torch.float32)
     op_weights, topk_ids, norm_out = torch.ops.npu.npu_moe_gating_top_k(
@@ -77,7 +106,7 @@ def fused_expert_bias_topk_npu(
         group_count=1,
         group_select_mode=0,
         renorm=1 if renormalize else 0,
-        norm_type=0 if scoring_func == "softmax" else 1,
+        norm_type=3 if use_mode3 else int(scoring_func == "sigmoid"),
         out_flag=False,
         routed_scaling_factor=1.0,
         eps=float(1e-20),
@@ -88,22 +117,15 @@ def fused_expert_bias_topk_npu(
     keep_branch_activations(logits_fp32, op_weights, topk_ids, norm_out)
 
     if (
-        renormalize
+        use_mode3
+        or renormalize
         or scoring_func == "softmax"
         or _USE_SIGMOID_NO_RENORM_OUTPUT
     ):
-        # For softmax, renorm=1 makes the op normalize the selected scores. For
-        # sigmoid, the custom MoeGatingTopK extension honors renorm=0 when the
-        # opt-in flag is enabled. In that configuration op_weights already are
-        # the selected un-biased sigmoid scores, so no score recomputation is
-        # needed. Keep the flag disabled with the stock CANN operator because
-        # its sigmoid path always renormalizes selected scores.
         topk_weights = op_weights
     else:
-        # Sigmoid + renormalize=False cannot use op_weights: MoeGatingTopK
-        # normalizes sigmoid weights regardless of the renorm attribute. Avoid
-        # materializing the op's full [M, E] normOut; gather only [M, K] raw
-        # logits and apply the same elementwise sigmoid used by WeLM.
+        # Stock mode 1 normalizes selected sigmoid weights even with renorm=0.
+        # Rebuild only the [M, K] scores for deployments using that behavior.
         selected_logits = torch.gather(
             logits_fp32,
             dim=1,
@@ -123,6 +145,7 @@ def fused_topk_npu(
     layer_id: Optional[int] = None,
     expert_bias: Optional[torch.Tensor] = None,
     scoring_func_override: Optional[str] = None,
+    native_router_sigmoid: bool = False,
 ) -> "TopKOutput":
 
     use_grouped_topk = topk_config.use_grouped_topk
@@ -138,6 +161,7 @@ def fused_topk_npu(
             top_k=topk_config.top_k,
             scoring_func=scoring_func_override or topk_config.scoring_func,
             renormalize=renormalize,
+            native_router_sigmoid=native_router_sigmoid and not use_grouped_topk,
         )
 
     # sqrtsoftplus (DSV4 noaux_tc): top-k over (scores + bias); weights from

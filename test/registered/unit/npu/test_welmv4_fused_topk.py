@@ -1,5 +1,4 @@
-from types import SimpleNamespace
-
+import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
@@ -16,6 +15,8 @@ def _fused_expert_bias_topk_npu(*args, **kwargs):
 
 
 def _install_fake_npu_op(monkeypatch, *, force_normalized_weights=False):
+    from sglang.srt.hardware_backend.npu.moe import topk
+
     calls = []
 
     def fake_op(x, **kwargs):
@@ -26,11 +27,80 @@ def _install_fake_npu_op(monkeypatch, *, force_normalized_weights=False):
         if force_normalized_weights or kwargs["norm_type"] == 1 or kwargs["renorm"]:
             weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
         norm_scores = scores if kwargs["out_flag"] else torch.empty(0)
-        calls.append(kwargs)
-        return weights, ids.to(torch.int32), norm_scores
+        ids = ids.to(torch.int32)
+        calls.append(dict(kwargs, returned_weights=weights, returned_ids=ids))
+        return weights, ids, norm_scores
 
-    monkeypatch.setattr(torch.ops, "npu", SimpleNamespace(npu_moe_gating_top_k=fake_op))
+    monkeypatch.setattr(topk.torch.ops.npu, "npu_moe_gating_top_k", fake_op, raising=False)
     return calls
+
+
+@pytest.mark.parametrize("rows", [1, 8])
+def test_welm_mk_sigmoid_returns_fused_weights_and_ids(monkeypatch, rows):
+    from sglang.srt.hardware_backend.npu.moe import topk
+
+    monkeypatch.setattr(topk, "_has_arch35_topk", lambda _: True)
+    calls = _install_fake_npu_op(monkeypatch)
+    logits = torch.linspace(-1, 1, 512).repeat(rows, 1)
+    bias = torch.zeros(512)
+    bias[0] = 1.0  # Select expert 0 using bias, but return its unbiased score.
+
+    weights, ids = _fused_expert_bias_topk_npu(
+        logits,
+        bias,
+        top_k=10,
+        scoring_func="sigmoid",
+        renormalize=False,
+        native_router_sigmoid=True,
+    )
+
+    (call,) = calls
+    assert (call["norm_type"], call["renorm"], call["out_flag"]) == (3, 0, False)
+    assert ids is call["returned_ids"]
+    assert weights is call["returned_weights"]
+    scores = logits.sigmoid()
+    expected_ids = (scores + bias).topk(10).indices
+    assert torch.equal(ids.long(), expected_ids)
+    torch.testing.assert_close(weights, scores.gather(1, expected_ids))
+
+
+@pytest.mark.parametrize(
+    "use_mk,rows,experts,k,dtype,direct_output,arch35",
+    [
+        (False, 8, 512, 10, torch.float32, False, True),
+        (False, 8, 512, 10, torch.float32, True, True),
+        (True, 0, 512, 10, torch.float32, False, True),
+        (True, 8, 256, 10, torch.float32, False, True),
+        (True, 8, 512, 8, torch.float32, False, True),
+        (True, 8, 512, 10, torch.bfloat16, False, True),
+        (True, 8, 512, 10, torch.float32, False, False),
+    ],
+)
+def test_welm_sigmoid_preserves_legacy_path(
+    monkeypatch, use_mk, rows, experts, k, dtype, direct_output, arch35
+):
+    from sglang.srt.hardware_backend.npu.moe import topk
+
+    monkeypatch.setattr(topk, "_USE_SIGMOID_NO_RENORM_OUTPUT", direct_output)
+    monkeypatch.setattr(topk, "_has_arch35_topk", lambda _: arch35)
+    calls = _install_fake_npu_op(monkeypatch)
+    logits = torch.linspace(-1, 1, experts).repeat(rows, 1).to(dtype)
+    weights, ids = _fused_expert_bias_topk_npu(
+        logits,
+        torch.zeros(experts),
+        top_k=k,
+        scoring_func="sigmoid",
+        renormalize=False,
+        native_router_sigmoid=use_mk,
+    )
+
+    (call,) = calls
+    assert (call["norm_type"], call["renorm"]) == (1, 0)
+    if direct_output:
+        assert weights is call["returned_weights"]
+    else:
+        assert weights is not call["returned_weights"]
+        torch.testing.assert_close(weights, logits.float().gather(1, ids.long()).sigmoid())
 
 
 def test_sigmoid_without_renorm_gathers_unbiased_scores(monkeypatch):
