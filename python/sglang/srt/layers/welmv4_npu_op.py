@@ -2561,7 +2561,8 @@ def _welmv4_decode_hash_buffer(batch_size, block_b, device, *, can_pad=True):
     # In SIMD mode a masked tail can lower to read/modify/write across planes.
     # Give each tile a disjoint, full-width destination. Consumers slice the
     # logical prefix of each row, while the launch retains the physical tensor.
-    padded = use_welm_native_triton() and can_pad and block_b == 128 and batch_size > 0
+    # Eight int32 lanes occupy one 32-byte store granule.
+    padded = use_welm_native_triton() and can_pad and block_b > 0 and block_b % 8 == 0 and batch_size > 0
     pitch = triton.cdiv(batch_size, block_b) * block_b if padded else batch_size
     storage = torch.empty((_WELMV4_OE_BRANCHES, pitch), dtype=torch.int32, device=device)
     options = {"PADDED_OUTPUT": True, "compile_mode": "simd"} if padded else {}
@@ -2576,7 +2577,7 @@ def welmv4_oe_hash_decode_4way_npu(
     *,
     vocab_size: int,
     oe_vocab_sizes: Sequence[int],
-    block_b: int = 128,
+    block_b: Optional[int] = None,
 ) -> torch.Tensor:
     """Return int32 hashed ids with layout [4, batch_size] for decode."""
     oe_v0, oe_v1, oe_v2, oe_v3 = _validate_welmv4_oe_vocab_sizes(
@@ -2588,6 +2589,10 @@ def welmv4_oe_hash_decode_4way_npu(
         or column_starts.numel() < batch_size
     ):
         raise ValueError("decode metadata must contain at least batch_size entries")
+    if block_b is None:
+        block_b = 128
+        if batch_size and use_welm_native_triton():
+            block_b = max(8, min(128, triton.next_power_of_2(batch_size)))
     output, options = _welmv4_decode_hash_buffer(
         batch_size, block_b, input_ids.device, can_pad=token_table.numel() > 0
     )
