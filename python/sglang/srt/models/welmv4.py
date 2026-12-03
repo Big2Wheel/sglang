@@ -1360,8 +1360,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 )
             if single_stream_mk or shared_on_capture_stream:
                 keep_branch_activations(hidden_states, router_logits)
-            if single_stream_mk:
-                shared_output = self._forward_shared_expert(hidden_states, shared_temporaries=shared_temporaries)
             if enable_npu_decode_like_dual_stream:
                 # Start after the router Cube GEMM. The shared expert overlaps
                 # routing, dispatch, and the routed-expert path until final add;
@@ -1412,6 +1410,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     hidden_states,
                     router_logits,
                     num_token_non_padded=num_token_non_padded,
+                )
+            if single_stream_mk:
+                # Submit routing before shared SwiGLU so TopK can use its first Vector lane.
+                shared_output = self._forward_shared_expert(
+                    hidden_states, shared_temporaries=shared_temporaries
                 )
         if (
             _is_npu
