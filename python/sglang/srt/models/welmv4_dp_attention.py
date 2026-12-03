@@ -499,6 +499,7 @@ class WelmDpLayerState:
     hidden_layout: WelmDpLayout
     residual_layout: Optional[WelmDpLayout]
     row_layout: "WelmDpMoeRowLayout"
+    pre_moe_rows_masked: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1429,6 +1430,19 @@ class WelmDpAttentionExecutor:
         assert residual is not None
         self._assert_fp32_residual(residual)
         if layer.self_attn.use_o_norm:
+            from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+                use_welm_native_triton,
+                welm_native_decode_capture_active,
+            )
+
+            invalid_rows = None
+            if (
+                batch_plan.moe_transport is WelmMoeTransport.DEEPEP_LOW_LATENCY_SCATTERED
+                and attn_output.device.type == "npu"
+                and welm_native_decode_capture_active(forward_batch)
+                and use_welm_native_triton()
+            ):
+                invalid_rows = welm_dp_attn_scattered_invalid_mask(active_view)
             attn_output, residual, _ = mmq_style_norm_after_attn(
                 attn_output,
                 residual,
@@ -1436,7 +1450,9 @@ class WelmDpAttentionExecutor:
                 layer.post_attention_layernorm.weight,
                 layer.post_attention_layernorm.eps,
                 return_fp32_out=False,
+                invalid_rows=invalid_rows,
             )
+            state.pre_moe_rows_masked = invalid_rows is not None
         else:
             attn_output, residual, _ = layer.post_attention_layernorm(
                 attn_output, residual, clone_fp32_out=True
@@ -1679,8 +1695,9 @@ class WelmDpAttentionExecutor:
         )
         invalid_mask = welm_dp_attn_scattered_invalid_mask(active_view)
         assert state.residual is not None
-        state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
-        state.residual.masked_fill_(invalid_mask[:, None], 0)
+        if not state.pre_moe_rows_masked:
+            state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
+            state.residual.masked_fill_(invalid_mask[:, None], 0)
 
         # AUTO already resolves this group-wide non-extend round to LL.
         # Retain legal, distinct TopK IDs for dummy rows and zero only their

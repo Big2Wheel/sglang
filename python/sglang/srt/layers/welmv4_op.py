@@ -309,6 +309,7 @@ def mmq_style_norm_after_attn_kernel(
     eps: float,
     BLOCK_SIZE: tl.constexpr,  # pylint: disable=invalid-name
     WRITE_FP32_OUT: tl.constexpr,  # pylint: disable=invalid-name
+    invalid_rows_ptr,
 ):
     cols_offsets = tl.arange(0, BLOCK_SIZE)
     mask = cols_offsets < cols
@@ -328,6 +329,10 @@ def mmq_style_norm_after_attn_kernel(
         hs = onorm_out.to(hs.dtype)
         hs += residual
         rnorm_out, _ = _do_mmq_rms_norm(hs, rnorm_gamma, cols, eps)
+        if invalid_rows_ptr is not None:
+            invalid = tl.load(invalid_rows_ptr + row_id) != 0
+            hs = tl.where(invalid, 0.0, hs)
+            rnorm_out = tl.where(invalid, 0.0, rnorm_out)
         tl.store(residual_out_ptr + offsets, hs, mask=mask)
         if WRITE_FP32_OUT:
             tl.store(fp32_out_ptr + offsets, rnorm_out, mask=mask)
@@ -342,6 +347,7 @@ def mmq_style_norm_after_attn(
     eps: float,
     *,
     return_fp32_out: bool = True,
+    invalid_rows: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert hidden_states.dim() == 2
     assert residual.dim() == 2
@@ -376,6 +382,7 @@ def mmq_style_norm_after_attn(
         eps,
         block_size,
         return_fp32_out,
+        invalid_rows,
     )
     return output, residual_out, fp32_out
 
