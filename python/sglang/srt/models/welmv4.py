@@ -17,6 +17,7 @@
 """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
 import logging
 import os
+from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -1498,16 +1499,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 else moe_expert_parallel_all_reduce(experts_output)
             )
         else:
+            route_scope = nullcontext()
             if (_is_npu and hidden_states.shape[0] > 0 and moe_a2a_backend.is_deepep()
                     and welm_native_decode_capture_active(forward_batch)
                     and isinstance(topk_output, StandardTopKOutput)
                     and self._resolve_deepep_mode_for_topk(is_prefill_batch) == DeepEPMode.LOW_LATENCY):
-                # DeepEP LL consumes int64 IDs. Bind that tensor in the model so
-                # dispatch and combine reuse the same immutable route IDs.
-                ll_ids = topk_output.topk_ids.to(torch.int64)
-                keep_branch_activations(ll_ids)
-                topk_output = topk_output._replace(topk_ids=ll_ids)
-            experts_output = self.experts(hidden_states, topk_output)
+                route_scope = get_forward().scoped(deepep_ll_bind_route_ids=True)
+            with route_scope:
+                experts_output = self.experts(hidden_states, topk_output)
         if return_components and skip_component_output:
             if enable_npu_shared_alt_stream and not shared_on_capture_stream:
                 # This early return hands shared_output to the caller, so it is

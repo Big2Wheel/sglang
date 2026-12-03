@@ -935,7 +935,18 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         buffer = self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
-        topk_ids = topk_ids.to(torch.int64)
+        bind_ids = _is_npu and get_forward().deepep_ll_bind_route_ids
+        strategy = getattr(buffer, "low_latency_strategy", None) if bind_ids else None
+        # The default Ascend LL strategy uses INT32 IDs for both SDK calls.
+        if not (strategy is not None and not _use_zbal
+                and topk_ids.dtype == torch.int32 and strategy.get_name() == "default"):
+            topk_ids = topk_ids.to(torch.int64)
+        if bind_ids:
+            from sglang.srt.hardware_backend.npu.graph_runner.welm_native_backend import (
+                keep_branch_activations,
+            )
+
+            keep_branch_activations(topk_ids)
         expected_m = (
             hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
             + self.num_experts

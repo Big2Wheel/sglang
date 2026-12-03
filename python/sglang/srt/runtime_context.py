@@ -486,6 +486,8 @@ class ForwardFlags:
         # lets WeLMv4 switch its small mirror suffix to low-latency dispatch
         # without changing the batch's prefill identity.
         "deepep_mode_override": None,
+        # Bind the final expert IDs for the lifetime of a captured LL decode graph.
+        "deepep_ll_bind_route_ids": False,
         # Optional per-call LL dispatch capacity. The process-wide DeepEP
         # buffer remains sized for the largest configured capacity.
         "deepep_num_max_dispatch_tokens_override": None,
