@@ -115,6 +115,7 @@ if is_npu():
         use_welm_native_triton,
         welm_native_capture_active,
         keep_branch_activations,
+        welm_ll_weights_only_used_by_combine,
         welm_native_decode_capture_active,
     )
     from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
@@ -1085,6 +1086,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         valid_row_mask: Optional[torch.Tensor] = None,
         invalid_row_mask: Optional[torch.Tensor] = None,
         invalid_topk_id: Optional[int] = None,
+        discard_padded_weights: bool = False,
     ) -> StandardTopKOutput:
         if valid_row_mask is not None:
             if (
@@ -1123,7 +1125,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_ids.masked_fill_(padded_rows[:, None], int(invalid_topk_id))
         elif not preserve_padded_ids:
             topk_ids.masked_fill_(padded_rows[:, None], -1)
-        topk_output.topk_weights.masked_fill_(padded_rows[:, None], 0)
+        if not discard_padded_weights:
+            topk_output.topk_weights.masked_fill_(padded_rows[:, None], 0)
         return topk_output
 
     @staticmethod
@@ -1162,6 +1165,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         resolved_moe_ep_group=None,
         *,
         native_router_sigmoid: bool = False,
+        discard_padded_combine_rows: bool = False,
     ) -> torch.Tensor:
         if allow_inplace_expert_shared_merge and return_components:
             raise RuntimeError(
@@ -1435,6 +1439,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 valid_row_mask=valid_row_mask,
                 invalid_row_mask=invalid_row_mask,
                 invalid_topk_id=invalid_topk_id,
+                discard_padded_weights=(
+                    discard_padded_combine_rows
+                    and preserve_padded_ids
+                    and invalid_topk_id is None
+                    and not self._forward_hooks
+                    and welm_ll_weights_only_used_by_combine(self.experts)
+                ),
             )
         if enable_npu_prefill_normal_shared_overlap:
             # Ordinary non-mirror prefill keeps LOCAL token rows and DeepEP
@@ -1507,6 +1518,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 route_scope = get_forward().scoped(deepep_ll_bind_route_ids=True)
             with route_scope:
                 experts_output = self.experts(hidden_states, topk_output)
+        if _is_npu and shared_output is not None and welm_native_decode_capture_active(forward_batch):
+            keep_branch_activations(shared_output, experts_output)
         if return_components and skip_component_output:
             if enable_npu_shared_alt_stream and not shared_on_capture_stream:
                 # This early return hands shared_output to the caller, so it is
@@ -1519,8 +1532,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 if shared_output is not None
                 else None,
             )
-        if _is_npu and shared_output is not None and welm_native_decode_capture_active(forward_batch):
-            keep_branch_activations(shared_output, experts_output)
         final_hidden_states = experts_output
         self.last_final_experts_output = None
         self.last_final_shared_output = None
@@ -4000,6 +4011,8 @@ class Qwen2MoeDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         residual: Optional[torch.Tensor],
+        *,
+        defer_decode_merge: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self._welm_dp_executor is None:
             return self._forward_non_dp(
@@ -4011,6 +4024,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
             hidden_states=hidden_states,
             forward_batch=forward_batch,
             residual=residual,
+            defer_decode_merge=defer_decode_merge,
         )
 
     def prepare_graph_mirror_input(self, hidden_states, residual, batch, indices):
@@ -5127,6 +5141,42 @@ class Qwen2MoeModel(nn.Module):
         aux_hidden_states = [restore_tensor(hidden) for hidden in aux_hidden_states]
         return hidden_states, aux_hidden_states
 
+    def _can_defer_decode_merge(self, index, batch):
+        """Only hand raw MoE branches to the immediately following local norm."""
+        if (
+            not _is_npu or not welm_native_decode_capture_active(batch)
+            or not use_welm_native_triton() or batch.is_extend_in_batch
+            or batch.welm_prefill_graph is not None or index + 1 >= self.end_layer
+            or index + 1 in self.layers_to_capture
+        ):
+            return False
+        current, following = self.layers[index], self.layers[index + 1]
+        # Respect substituted/skip layers and hooks that consume the ordinary
+        # layer output, layer input, or normalization module's outputs.
+        for i, layer in ((index, current), (index + 1, following)):
+            if (
+                type(layer) is not Qwen2MoeDecoderLayer
+                or layer.layer_id != i or layer.physical_layer_id != i
+                or layer.is_nextn or layer._welm_dp_executor is None
+                or layer._welm_dp_executor.runner_plan.role is not WelmRunnerRole.TARGET_DP
+                or layer.__dict__.get("forward") is not None
+                or layer._forward_hooks or layer._forward_pre_hooks
+            ):
+                return False
+        norm = following.input_layernorm
+        return (
+            not current.is_final_layer
+            and type(current.mlp) is Qwen2MoeSparseMoeBlock
+            and current.mlp.shared_expert is not None
+            and get_moe_a2a_backend().is_deepep()
+            and not (current.mlp._forward_hooks or current.mlp._forward_pre_hooks)
+            and type(norm) is WelmV4CommunicatorRMSNorm
+            and type(norm.norm) is WelmV4FusedRMSNorm
+            and norm.norm._forward_method == norm.norm.forward_npu
+            and not (norm._forward_hooks or norm._forward_pre_hooks
+                     or norm.norm._forward_hooks or norm.norm._forward_pre_hooks)
+        )
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -5261,9 +5311,15 @@ class Qwen2MoeModel(nn.Module):
                     aux_hidden_states.append(aux_hidden)
                 with get_global_expert_distribution_recorder().with_current_layer(i):
                     layer = self.layers[i]
-                    hidden_states, residual = layer(
-                        positions, hidden_states, forward_batch, residual
-                    )
+                    if self._can_defer_decode_merge(i, forward_batch):
+                        hidden_states, residual = layer(
+                            positions, hidden_states, forward_batch, residual,
+                            defer_decode_merge=True,
+                        )
+                    else:
+                        hidden_states, residual = layer(
+                            positions, hidden_states, forward_batch, residual
+                        )
         if not self.pp_group.is_last_rank:
             return PPProxyTensors(
                 {

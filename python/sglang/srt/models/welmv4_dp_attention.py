@@ -492,14 +492,22 @@ class WelmBatchExecutionPlan:
     moe_transport: WelmMoeTransport
 
 
+@dataclass(frozen=True, slots=True)
+class _DecodeMoeBranches:
+    experts: torch.Tensor
+    shared: Optional[torch.Tensor]
+    invalid_rows: torch.Tensor
+
+
 @dataclass(slots=True)
 class WelmDpLayerState:
-    hidden_states: torch.Tensor
+    hidden_states: torch.Tensor | _DecodeMoeBranches
     residual: Optional[torch.Tensor]
     hidden_layout: WelmDpLayout
     residual_layout: Optional[WelmDpLayout]
     row_layout: "WelmDpMoeRowLayout"
     pre_moe_rows_masked: bool = False
+    defer_decode_merge: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -854,9 +862,10 @@ class WelmDpAttentionExecutor:
         *,
         layer: Any,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | _DecodeMoeBranches,
         forward_batch: "ForwardBatch",
         residual: Optional[torch.Tensor],
+        defer_decode_merge: bool = False,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         plan = self.runner_plan
         if not plan.finalized:
@@ -1068,6 +1077,7 @@ class WelmDpAttentionExecutor:
                 row_layout=row_layout,
             )
 
+        state.defer_decode_merge = defer_decode_merge
         state = self._run_moe_transport(
             layer=layer,
             state=state,
@@ -1182,9 +1192,30 @@ class WelmDpAttentionExecutor:
         self,
         *,
         layer: Any,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | _DecodeMoeBranches,
         residual: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        residual_after_layernorm = (
+            layer.ppln and layer.layer_id not in layer.prenorm_layer_idx
+        )
+        if isinstance(hidden_states, _DecodeMoeBranches):
+            from sglang.srt.hardware_backend.npu.graph_runner.welm_branch_input_norm import (
+                try_branch_input_norm,
+            )
+
+            branches = hidden_states
+            fused = try_branch_input_norm(
+                branches.experts, branches.shared, branches.invalid_rows, residual,
+                layer.input_layernorm.weight, layer.input_layernorm.eps,
+                residual_after_layernorm,
+            )
+            if fused is not None:
+                return fused
+            hidden_states = branches.experts
+            if branches.shared is not None:
+                hidden_states.add_(branches.shared)
+            hidden_states.masked_fill_(branches.invalid_rows[:, None], 0)
+
         if hidden_states.shape[0] == 0:
             if residual is not None and residual.dtype != torch.float32:
                 raise RuntimeError(
@@ -1196,9 +1227,6 @@ class WelmDpAttentionExecutor:
                 else hidden_states.new_zeros(hidden_states.shape, dtype=torch.float32)
             )
 
-        residual_after_layernorm = (
-            layer.ppln and layer.layer_id not in layer.prenorm_layer_idx
-        )
         if residual_after_layernorm:
             hidden_states, _, residual = layer.input_layernorm(
                 hidden_states,
@@ -1226,7 +1254,7 @@ class WelmDpAttentionExecutor:
         self,
         *,
         layer: Any,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | _DecodeMoeBranches,
         residual: Optional[torch.Tensor],
         input_is_scattered: bool,
         defer_hidden_all_gather: bool,
@@ -1700,29 +1728,47 @@ class WelmDpAttentionExecutor:
             state.residual.masked_fill_(invalid_mask[:, None], 0)
 
         # AUTO already resolves this group-wide non-extend round to LL.
-        # Retain legal, distinct TopK IDs for dummy rows and zero only their
-        # weights; NORMAL's -1 sentinel is not part of the LL contract.
+        # LL needs legal, distinct IDs even for dummy rows. Only the combined
+        # result is published, after these rows have been cleared.
+        defer_merge = (
+            state.defer_decode_merge and not layer.is_final_layer
+            and plan.has_moe_ep and active_view.local_real_rows > 0
+            and active_view is state.row_layout.current
+            and state.hidden_states.dtype == torch.bfloat16
+            and 0 < state.hidden_states.shape[0] < 40
+            and state.hidden_states.shape[1] == 2048
+        )
+        mk_target_decode = (
+            state.hidden_states.device.type == "npu"
+            and plan.role is WelmRunnerRole.TARGET_DP
+            and not forward_batch.is_extend_in_batch
+            and welm_native_decode_capture_active(forward_batch)
+        )
         mlp_output = layer.mlp(
             state.hidden_states,
             None,
             forward_batch,
             False,
-            return_components=False,
+            return_components=defer_merge,
+            skip_component_output=defer_merge,
             use_welm_local_ep_moe=False,
             use_welm_decode_like_stream_policy=True,
             valid_row_mask=valid_mask,
             invalid_row_mask=invalid_mask,
             invalid_topk_id=None,
-            allow_inplace_expert_shared_merge=True,
+            discard_padded_combine_rows=mk_target_decode,
+            allow_inplace_expert_shared_merge=not defer_merge,
             native_router_sigmoid=(
-                state.hidden_states.device.type == "npu"
-                and welm_native_decode_capture_active(forward_batch)
-                and plan.role is WelmRunnerRole.TARGET_DP
-                and not forward_batch.is_extend_in_batch
+                mk_target_decode
                 and state.hidden_states.dtype == torch.bfloat16
                 and layer.mlp.shared_expert is not None
             ),
         )
+        if defer_merge:
+            _, experts, shared = mlp_output
+            state.hidden_states = _DecodeMoeBranches(experts, shared, invalid_mask)
+            return state
+
         state.hidden_states = self._store_final_components(layer, mlp_output)
         state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
 

@@ -54,6 +54,42 @@ def welm_native_decode_capture_active(forward_batch) -> bool:
     )
 
 
+def welm_ll_weights_only_used_by_combine(experts) -> bool:
+    """The default Ascend LL strategy dispatches by ID and combines per source row."""
+    from sglang.srt.layers.moe.token_dispatcher.deepep import (
+        DeepEPBuffer,
+        DeepEPDispatcher,
+        _use_zbal,
+    )
+
+    runner = getattr(experts.quant_method, "runner", None)
+    if (
+        _use_zbal
+        or runner is None
+        or not runner.runner_backend.is_ascend()
+        or runner.fused_func is not None
+        or runner.lora_enabled
+        or experts._forward_pre_hooks
+        or experts._forward_hooks
+    ):
+        return False
+    dispatcher = experts.dispatcher
+    inners = getattr(dispatcher, "_inners", ())
+    if len(inners) != 1 or not isinstance(inners[0], DeepEPDispatcher):
+        return False
+    inner = inners[0]
+    # Registered hooks can inspect route weights before the transport mask.
+    if any(
+        d._original_dispatch_func or d._original_combine_func
+        for d in (dispatcher, inner)
+    ):
+        return False
+    if inner._deepep_dispatch_hooks and inner._deepep_dispatch_hooks.hook_dict:
+        return False
+    strategy = getattr(DeepEPBuffer._state().buffer, "low_latency_strategy", None)
+    return strategy is not None and strategy.get_name() == "default"
+
+
 @cache
 def get_welm_triton_native():
     """Return the public MK binder when Triton supports the MK child ABI."""
