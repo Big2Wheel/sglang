@@ -294,6 +294,16 @@ class DeepEPBuffer:
         finally:
             buffer.group = original_group
 
+        if normal_strategy_name == "allgather" and normal_comm_group.size() == 8:
+            # Keep shared DeepEP and LOW_LATENCY untouched. CANN 9.2.1 NORMAL
+            # large BF16 ReduceScatter needs bounded rank-major token slices.
+            from .normal_allgather_bounded import BoundedNormalAllGather
+
+            buffer.normal_strategy = BoundedNormalAllGather(
+                buffer.normal_strategy.runtime, normal_comm_group
+            )
+            logger.info("Dedicated NORMAL AllGather: BF16 ReduceScatter bound=8 MiB")
+
         if buffer.low_latency_strategy is not original_low_latency_strategy:
             raise RuntimeError(
                 f"Enabling DeepEP normal {normal_strategy_name} unexpectedly "
