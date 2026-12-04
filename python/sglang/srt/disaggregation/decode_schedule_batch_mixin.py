@@ -10,6 +10,7 @@ import torch
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.mem_cache.common import maybe_cache_unfinished_req
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,61 @@ if TYPE_CHECKING:
 
 class ScheduleBatchDisaggregationDecodeMixin:
 
+    def _can_prepare_prebuilt_metadata_only(self: ScheduleBatch) -> bool:
+        """Fresh, ordinary PD requests use PREBUILT only for the handoff."""
+        if (
+            not self.spec_algorithm.is_none()
+            or self.return_logprob
+            or self.return_hidden_states
+            or self.has_grammar
+            or self.model_config.is_multimodal
+            or self.model_config.is_encoder_decoder
+        ):
+            return False
+
+        disagg = get_disagg()
+        parallel = get_parallel()
+        if (
+            disagg.disaggregation_mode != "decode"
+            or disagg.disaggregation_decode_enable_radix_cache
+            or disagg.disaggregation_decode_enable_offload_kvcache
+            or parallel.pp_size != 1
+            or parallel.dcp_enabled
+            or get_memory().enable_hisparse
+        ):
+            return False
+
+        # Only the built-in chunk caches have an audited handoff here.
+        # In particular, don't assume registered caches or wrappers share it.
+        from sglang.srt.mem_cache.chunk_cache import ChunkCache, SWAChunkCache
+
+        if type(self.tree_cache) not in (ChunkCache, SWAChunkCache):
+            return False
+
+        return all(
+            req.decode_batch_idx == 0
+            and req.retraction_count == 0
+            and not req.is_retracted
+            and not req.retracted_stain
+            and not getattr(req, "pd_rebootstrap_in_progress", False)
+            and not req.is_dllm()
+            and req.multimodal_inputs is None
+            and req.input_embeds is None
+            and req.positional_embed_overrides is None
+            and req.session is None
+            and not req.return_routed_experts
+            and not req.return_sampling_mask
+            and len(req.output_ids) == 1
+            and req.extend_range.end == req.kv_committed_len
+            and req.kv_committed_len == len(req.origin_input_ids)
+            and 0
+            <= req.extend_range.start
+            == len(req.prefix_indices)
+            <= req.extend_range.end
+            <= len(req.full_untruncated_fill_ids)
+            for req in self.reqs
+        ) and bool(self.reqs)
+
     def prepare_for_prebuilt(self: ScheduleBatch):
         """
         Prepare a prebuilt extend by populate metadata
@@ -30,30 +86,42 @@ class ScheduleBatchDisaggregationDecodeMixin:
 
         self.forward_mode = ForwardMode.PREBUILT
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[len(r.prefix_indices) :] for r in reqs]
-        extend_num_tokens = sum(len(ids) for ids in input_ids)
+        metadata_only = self._can_prepare_prebuilt_metadata_only()
         seq_lens = []
         pre_lens = []
         req_pool_indices = []
 
         # Pre-calculate total size
         total_size = sum(req.extend_range.length for req in reqs)
-        out_cache_loc = torch.empty(total_size, dtype=torch.int64, device=self.device)
+        if metadata_only:
+            # Input IDs for the first DECODE come from FutureMap, and
+            # prepare_for_decode allocates a new per-request out_cache_loc.
+            # Keep the request's committed KV and prefix metadata unchanged.
+            input_ids = out_cache_loc = None
+            extend_num_tokens = total_size
+        else:
+            input_ids = [r.get_fill_ids()[len(r.prefix_indices) :] for r in reqs]
+            extend_num_tokens = sum(len(ids) for ids in input_ids)
+            out_cache_loc = torch.empty(
+                total_size, dtype=torch.int64, device=self.device
+            )
 
-        # Fill the tensor in one pass
         offset = 0
-        for i, req in enumerate(reqs):
+        for req in reqs:
             req_pool_indices.append(req.req_pool_idx)
             pre_len = len(req.prefix_indices)
 
-            chunk = self.req_to_token_pool.req_to_token[req.req_pool_idx][
-                pre_len : pre_len + req.extend_range.length
-            ]
-            assert (
-                offset + req.extend_range.length <= total_size
-            ), f"Exceeds total size: offset={offset}, req.extend_range.length={req.extend_range.length}, total_size={total_size}"
-            out_cache_loc[offset : offset + req.extend_range.length] = chunk
-            offset += req.extend_range.length
+            if out_cache_loc is not None:
+                extend_len = req.extend_range.length
+                chunk = self.req_to_token_pool.req_to_token[req.req_pool_idx][
+                    pre_len : pre_len + extend_len
+                ]
+                assert offset + extend_len <= total_size, (
+                    f"Exceeds total size: offset={offset}, "
+                    f"req.extend_range.length={extend_len}, total_size={total_size}"
+                )
+                out_cache_loc[offset : offset + extend_len] = chunk
+                offset += extend_len
 
             seq_len = len(req.origin_input_ids) + max(0, len(req.output_ids) - 1)
             seq_lens.append(seq_len)
@@ -77,8 +145,12 @@ class ScheduleBatchDisaggregationDecodeMixin:
             pre_lens.append(pre_len)
 
         # Set fields
-        self.input_ids = torch.tensor(
-            sum(input_ids, array("q")), dtype=torch.int32, device=self.device
+        self.input_ids = (
+            None
+            if input_ids is None
+            else torch.tensor(
+                sum(input_ids, array("q")), dtype=torch.int32, device=self.device
+            )
         )
         self.req_pool_indices = torch.tensor(
             req_pool_indices, dtype=torch.int64, device=self.device

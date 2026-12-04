@@ -26,6 +26,7 @@ class NgramEmbeddingManager:
     n: int
     k: int
     welm_mixed_chunk: bool = False
+    welm_pd_decode_tail: bool = False
 
     def share_table_from(
         self, owner: "NgramEmbeddingManager"
@@ -149,6 +150,25 @@ class NgramEmbeddingManager:
                 is_npu()
                 and server_args.enable_mixed_chunk
                 and model_config.hf_config.architectures[0] == "WeLMV4MoeForCausalLM"
+            ),
+            welm_pd_decode_tail=(
+                use_ngram_embedding
+                and is_npu()
+                and server_args.disaggregation_mode == "decode"
+                and server_args.speculative_algorithm is None
+                and not server_args.enable_mixed_chunk
+                and not server_args.disaggregation_decode_enable_radix_cache
+                and not server_args.disaggregation_decode_enable_offload_kvcache
+                and not server_args.enable_hisparse
+                and server_args.pp_size == 1
+                and server_args.dcp_size == 1
+                and (ngram_embedding_n, ngram_embedding_k) == (3, 4)
+                and tuple(model_config.hf_config.architectures or ())
+                == ("WeLMV4MoeForCausalLM",)
+                and tuple(getattr(model_config.hf_config, "oe_grams", ()) or ())
+                == (2, 2, 3, 3)
+                and len(getattr(model_config.hf_config, "oe_vocab_sizes", ()) or ())
+                == 4
             ),
         )
 
@@ -276,32 +296,57 @@ class NgramEmbeddingManager:
         the whole request-scoped token-table row over RDMA is unnecessary.
         """
         reqs = [
-            req
-            for req in batch.reqs
+            (i, req)
+            for i, req in enumerate(batch.reqs)
             if getattr(req, "ngram_token_table_needs_init", False)
         ]
         if not reqs:
             return
 
+        seq_lens_cpu = batch.seq_lens_cpu
+        use_tail = (
+            self.welm_pd_decode_tail
+            and batch.forward_mode == ForwardMode.DECODE
+            and batch.spec_algorithm.is_none()
+            and batch.spec_info is None
+            and not batch.return_logprob
+            and not batch.return_hidden_states
+            and not batch.has_grammar
+            and not batch.model_config.is_multimodal
+            and not batch.model_config.is_encoder_decoder
+            and seq_lens_cpu is not None
+            and seq_lens_cpu.device.type == "cpu"
+            and seq_lens_cpu.shape == (len(batch.reqs),)
+        )
         all_tokens = []
         token_offsets = []
+        column_offsets = []
         request_lengths = []
         row_indices = []
         table_width = self.table.shape[1]
 
-        for req in reqs:
+        for i, req in reqs:
             if req.req_pool_idx is None:
                 raise RuntimeError(
                     "Cannot initialize a PD-decode ngram row before allocating "
                     f"req_pool_idx for request {req.rid}."
                 )
-            tokens = list(req.origin_input_ids)
-            tokens.extend(req.output_ids)
-            if len(tokens) > table_width:
+            history_len = len(req.origin_input_ids) + len(req.output_ids)
+            if history_len > table_width:
                 raise RuntimeError(
                     "PD-decode ngram history exceeds the token-table width: "
-                    f"request={req.rid}, history={len(tokens)}, width={table_width}."
+                    f"request={req.rid}, history={history_len}, width={table_width}."
                 )
+            if use_tail and _fresh_pd_decode_tail(req, seq_lens_cpu[i], history_len):
+                # Decode hashes the handoff at history_len-1 using only the
+                # preceding two columns. Each later step appends the next token
+                # before advancing that window. Leave older columns untouched.
+                tokens = [*req.origin_input_ids[-2:], req.output_ids[0]]
+                column_offsets.append(history_len - len(tokens))
+            else:
+                tokens = list(req.origin_input_ids)
+                tokens.extend(req.output_ids)
+                column_offsets.append(0)
             token_offsets.append(len(all_tokens))
             request_lengths.append(len(tokens))
             row_indices.append(req.req_pool_idx)
@@ -313,7 +358,11 @@ class NgramEmbeddingManager:
         row_indices_tensor = _history_tensor(
             row_indices, dtype=torch.int64, device=device
         )
-        column_starts = torch.zeros(len(reqs), dtype=torch.int32, device=device)
+        column_starts = (
+            _history_tensor(column_offsets, dtype=torch.int32, device=device)
+            if any(column_offsets)
+            else torch.zeros(len(reqs), dtype=torch.int32, device=device)
+        )
         req_lens = _history_tensor(request_lengths, dtype=torch.int32, device=device)
 
         if is_npu():
@@ -340,8 +389,30 @@ class NgramEmbeddingManager:
                 ignore_tokens=None,
             )
 
-        for req in reqs:
+        for _, req in reqs:
             req.ngram_token_table_needs_init = False
+
+
+def _fresh_pd_decode_tail(req: Req, seq_len_cpu, history_len: int) -> bool:
+    return (
+        req.decode_batch_idx == 1
+        and req.retraction_count == 0
+        and not req.is_retracted
+        and not req.retracted_stain
+        and not getattr(req, "pd_rebootstrap_in_progress", False)
+        and not req.is_dllm()
+        and req.grammar is None
+        and not req.return_logprob
+        and not req.return_hidden_states
+        and not req.return_routed_experts
+        and not req.return_sampling_mask
+        and len(req.output_ids) == 1
+        and req.multimodal_inputs is None
+        and req.input_embeds is None
+        and req.positional_embed_overrides is None
+        and req.session is None
+        and int(seq_len_cpu) == history_len
+    )
 
 
 def _history_tensor(values, *, dtype: torch.dtype, device) -> torch.Tensor:
